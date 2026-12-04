@@ -30,7 +30,7 @@ assert keep_temp_safe(22) == 22
 assert keep_temp_safe(30) == 26
 assert keep_temp_safe(10) == 18
 assert keep_temp_safe(18) == 18
-assert keep_temp_safe(NONE) == 26
+assert keep_temp_safe(None) == 26
 """,
     },
     {
@@ -47,7 +47,7 @@ assert check_room_temp(22) == "OK"
 assert check_room_temp(17) == "COLD"
 assert check_room_temp(28) == "HOT"
 assert check_room_temp(20) == "OK"
-assert check_room_temp(NONE) == "OK"
+assert check_room_temp(None) == "OK"
 """,
     },
     {
@@ -63,7 +63,7 @@ assert average_temp([20, 22, 24]) == 22.0
 assert average_temp([21, 22]) == 21.5
 assert average_temp([20, 20, 21]) == 20.3
 assert average_temp([]) == 0
-assert average_temp([19, NONE , 37]) == 19.0
+assert average_temp([19, None , 37]) == 19.0
 """,
     },
 ]
