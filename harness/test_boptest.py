@@ -1,24 +1,52 @@
 import requests
-import urllib3
 
-# Suppress SSL warning if the public academic server's certificate is expired
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+url = "http://127.0.0.1:8000"
+testcase = "bestest_hydronic_heat_pump"
 
-BASE_URL = "https://api.boptest.net"
-TESTCASE = "bestest_hydronic_heat_pump"
-
-print(f"Selecting {TESTCASE}...")
-resp = requests.post(f"{BASE_URL}/testcases/{TESTCASE}/select", verify=False).json()
-testid = resp["testid"]
-print(f"Started testid: {testid}")
+print("Connecting to local BOPTEST...")
+response = requests.post(f"{url}/testcases/{testcase}/select", timeout=45)
+testid = response.json()["testid"]
+print(f"Connected! Test ID for {testcase} is: {testid}")
 
 try:
-    step = requests.get(f"{BASE_URL}/step/{testid}", verify=False).json()["payload"]
-    print(f"Control step size: {step} seconds")
+    # 1. Start simulation at time 0 with no warmup
+    requests.put(
+        f"{url}/initialize/{testid}",
+        json={"start_time": 0, "warmup_period": 0},
+        timeout=45,
+    )
 
-    adv = requests.post(f"{BASE_URL}/advance/{testid}", json={}, verify=False).json()
-    print("Advance status:", adv.get("status"))
-    print("Sample measurements:", list(adv["payload"].keys())[:8])
+    # 2. Set simulation step size to 15 minutes (900 seconds)
+    requests.put(
+        f"{url}/step/{testid}",
+        json={"step": 900},
+        timeout=45,
+    )
+    print("Running 24-hour baseline simulation in 15-minute intervals...")
+
+    # 3. Step through 96 intervals (96 * 15 min = 24 hours)
+    for i in range(96):
+        adv = requests.post(
+            f"{url}/advance/{testid}",
+            json={},
+            timeout=45,
+        )
+        temp_k = adv.json()["payload"]["reaTZon_y"]
+        temp_c = temp_k - 273.15
+
+        # Print once every simulated hour (every 4 steps)
+        if (i + 1) % 4 == 0:
+            hour = (i + 1) // 4
+            print(f"Hour {hour:02d} | Room Temp: {temp_c:.2f} °C")
+
+    # 4. Fetch official BOPTEST KPIs
+    reply = requests.get(f"{url}/kpi/{testid}", timeout=45)
+    kpis = reply.json()["payload"]
+
+    print("\n--- 24-Hour Built-In Baseline KPIs ---")
+    for key, value in kpis.items():
+        print(f"  {key}: {value}")
+
 finally:
-    requests.put(f"{BASE_URL}/stop/{testid}", verify=False)
-    print("Test case stopped cleanly.")
+    requests.put(f"{url}/stop/{testid}", timeout=45)
+    print(f"\nTest case {testcase}  stopped successfully for test id:", testid)
