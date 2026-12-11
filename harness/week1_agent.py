@@ -30,7 +30,7 @@ assert keep_temp_safe(22) == 22
 assert keep_temp_safe(30) == 26
 assert keep_temp_safe(10) == 18
 assert keep_temp_safe(18) == 18
-assert keep_temp_safe(None) == 26
+assert keep_temp_safe() == 26
 """,
     },
     {
@@ -63,7 +63,7 @@ assert average_temp([20, 22, 24]) == 22.0
 assert average_temp([21, 22]) == 21.5
 assert average_temp([20, 20, 21]) == 20.3
 assert average_temp([]) == 0
-assert average_temp([19, None , 37]) == 19.0
+assert average_temp([19, , 37]) == 19.0
 """,
     },
 ]
