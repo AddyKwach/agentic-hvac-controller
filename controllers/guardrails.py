@@ -39,3 +39,11 @@ class SafetyGuardrails:
             "reasons": reasons,                  # List of rules that were triggered
         }
 
+
+
+#test block 
+if __name__ == "__main__":
+    g = SafetyGuardrails()
+    print("Test 1 (Normal):", g.validate(21.5, previous_setpoint=21.0))
+    print("Test 2 (Too hot):", g.validate(35.0, previous_setpoint=21.0))
+    print("Test 3 (Too cold):", g.validate(12.0, previous_setpoint=22.0))

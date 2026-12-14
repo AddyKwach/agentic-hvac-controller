@@ -111,6 +111,7 @@ for task in TASKS:
             "reply": reply,
             "passed": passed,
             "error": error,
+            "total_tokens": response.usage.total_tokens,
         }
         log_file.write(json.dumps(log_entry) + "\n")
 
