@@ -1,0 +1,73 @@
+{
+  "artifacts": {
+    "csv_path": "logs/llm_run.csv",
+    "trace_path": "logs/llm_trace.jsonl",
+    "report_path": "logs/judge_report.json"
+  },
+  "tier1_deterministic_verifier": {
+    "official_kpis": {
+      "tdis_tot": 0.000517,
+      "ener_tot": 0.054696,
+      "cost_tot": 0.013305,
+      "pele_tot": 0.019082,
+      "emis_tot": 0.009134,
+      "idis_tot": 0.0,
+      "pgas_tot": null,
+      "pdih_tot": null,
+      "time_rat": 0.000499
+    },
+    "steps": {
+      "total_steps": 16,
+      "supervisory_steps": 4,
+      "actuator_reversals_u_hp": 2
+    },
+    "guardrails": {
+      "clamped_steps": 0,
+      "clamped_rate_pct": 0.0,
+      "guardrail_fallback_steps": 0,
+      "by_reason": {},
+      "by_layer": {}
+    },
+    "electrical_power": {
+      "max_total_elec_power_w": 3663.69,
+      "p90_total_elec_power_w": 3582.85,
+      "median_total_elec_power_w": 2517.44,
+      "max_heat_pump_power_w": 3132.98
+    },
+    "llm_telemetry": {
+      "total_supervisory_calls": 4,
+      "first_try_schema_valid": 4,
+      "first_try_schema_compliance_pct": 100.0,
+      "final_schema_valid": 4,
+      "final_schema_compliance_pct": 100.0,
+      "reflection_retries_total": 0,
+      "llm_fallback_calls": 0,
+      "fallback_by_failure_reason": {},
+      "latency_ms": {
+        "mean_ms": 2032.74,
+        "median_ms": 1875.39,
+        "p95_ms": 2965.27,
+        "max_ms": 3154.16
+      },
+      "tokens": {
+        "prompt_tokens": 5177,
+        "completion_tokens": 293,
+        "total_tokens": 5470
+      }
+    }
+  },
+  "tier2_semantic_auditor": {
+    "deterministic_audit": {
+      "audited_records": 4,
+      "skipped_fallback_records": 0,
+      "passed_records": 4,
+      "flagged_records": 0,
+      "semantic_pass_rate_pct": 100.0,
+      "flags_by_category": {},
+      "flagged_steps": []
+    },
+    "llm_audit": {
+      "enabled": false
+    }
+  }
+}
