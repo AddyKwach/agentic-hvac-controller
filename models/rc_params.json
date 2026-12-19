@@ -1,0 +1,31 @@
+{
+  "dt_seconds": 900.0,
+  "train_days": 10,
+  "validation_days": 4,
+  "discrete_model": {
+    "a": 0.99737905,
+    "b": 0.00262095,
+    "c_p_c_per_w": 4.06217e-05,
+    "c_u_c_per_unit": 0.134359,
+    "d_c_per_step": -0.01382613
+  },
+  "physical_params": {
+    "tau_hours": 95.2603,
+    "nominal_cop": 3.2,
+    "R_k_per_w": 0.004837,
+    "C_j_per_k": 70898027.54,
+    "C_kwh_per_k": 19.6939,
+    "p_hp_max_w": 3307.57,
+    "p_hp_slope_w": 2092.45,
+    "p_hp_idle_w": 1097.18,
+    "aux_power_w": 530.7
+  },
+  "validation_days_11_14": {
+    "rmse_1step_builtin_c": 0.04958,
+    "rmse_1step_custom_c": 0.05414,
+    "rmse_1step_combined_c": 0.05191,
+    "rmse_6h_builtin_c": 0.52003,
+    "rmse_6h_custom_c": 0.56846,
+    "rmse_6h_combined_c": 0.54478
+  }
+}

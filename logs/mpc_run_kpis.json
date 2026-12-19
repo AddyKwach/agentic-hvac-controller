@@ -1,0 +1,33 @@
+{
+  "controller": "rc_mpc",
+  "steps": 96,
+  "days": 1.0,
+  "horizon_hours": 6.0,
+  "csv_path": "logs/mpc_run.csv",
+  "official_kpis": {
+    "tdis_tot": 0,
+    "idis_tot": 0,
+    "ener_tot": 0.3041391811100302,
+    "cost_tot": 0.0776746702676547,
+    "emis_tot": 0.05079124324537504,
+    "pele_tot": 0.019022162750220936,
+    "pgas_tot": null,
+    "pdih_tot": null,
+    "time_rat": 0.0003317453233819259
+  },
+  "diagnostics": {
+    "clamped_steps": 66,
+    "guardrail_fallback_steps": 0,
+    "mpc_solver_fallbacks": 0,
+    "guardrail_reasons": {
+      "anti_chatter_deadband_hold": 65,
+      "anti_chatter_reversal_dwell": 1
+    },
+    "actuator_reversals_u_hp": 30,
+    "max_total_elec_power_w": 3659.42,
+    "max_heat_pump_power_w": 3128.72,
+    "solve_ms_mean": 199.96,
+    "solve_ms_p95": 289.91,
+    "solve_ms_max": 377.08
+  }
+}
