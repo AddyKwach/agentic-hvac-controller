@@ -222,12 +222,17 @@ class HVACToolbox:
     # ------------------------------------------------------------------
     # Tool 3: Strictly guarded setpoint actuation
     # ------------------------------------------------------------------
-    def apply_setpoint(self, raw_setpoint: Any) -> Dict[str, Any]:
+    def apply_setpoint(
+        self,
+        raw_setpoint: Any,
+        *,
+        fallback_reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Route raw setpoint strictly through SafetyGuardrails -> PIController -> BOPTEST /advance."""
         fc = self._client.get_current_forecast_context(interval=self.step_seconds)
         pre_state = self._build_state(self._current_obs, fc)
 
-        # 1. Shared 4-Layer SafetyGuardrails (monitors total HVAC electrical power, 3300 W ceiling)
+        # Validate setpoint through shared 4-layer guardrails with explicit Layer 4 tag
         gr = self._guardrails.validate(
             raw_setpoint,
             previous_setpoint=self._prev_safe_setpoint,
@@ -239,6 +244,7 @@ class HVACToolbox:
             is_high_tariff=pre_state["is_high_tariff"],
             current_price=pre_state["price_eur_kwh"],
             sim_time_s=pre_state["sim_time_s"],
+            fallback_reason=fallback_reason,
         )
         safe_sp = gr["safe_setpoint"]
         self._prev_safe_setpoint = safe_sp
@@ -364,9 +370,17 @@ if __name__ == "__main__":
     assert mock_client.last_advance_payload["oveHeaPumY_activate"] == 1
     assert 0.0 <= mock_client.last_advance_payload["oveHeaPumY_u"] <= 1.0
 
-    # 5. Verify Tool 3: Layer 3 peak demand ramp cap (3400 W >= 3300 W during high tariff)
+    # Verify Layer 3 peak demand ramp cap (3400 W >= 3300 W during high tariff)
     step2 = toolbox.apply_setpoint(23.0)
     assert step2["guardrail"]["safe_setpoint"] == 21.5
     assert "peak_demand_ramp_cap" in step2["guardrail"]["reasons"]
+
+    # Verify distinct Layer 4 fallback tags for API errors and timeouts
+    step3 = toolbox.apply_setpoint(None, fallback_reason="api_error")
+    assert step3["guardrail"]["used_fallback"] is True
+    assert "api_error_rbc_fallback" in step3["guardrail"]["reasons"]
+    step4 = toolbox.apply_setpoint(None, fallback_reason="api_timeout")
+    assert step4["guardrail"]["used_fallback"] is True
+    assert "api_timeout_rbc_fallback" in step4["guardrail"]["reasons"]
 
     print("[PASS] harness/tools.py offline unit tests passed (3 guarded tools verified).")

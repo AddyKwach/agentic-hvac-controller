@@ -43,6 +43,15 @@ def _parse_finite_float(value: Any) -> Optional[float]:
     return parsed
 
 
+def _resolve_layer4_reason(fallback_reason: Optional[str]) -> str:
+    """Map an explicit failure cause to its exact Layer 4 guardrail fallback tag."""
+    if fallback_reason in ("api_timeout", "api_timeout_rbc_fallback"):
+        return "api_timeout_rbc_fallback"
+    if fallback_reason in ("api_error", "api_error_rbc_fallback"):
+        return "api_error_rbc_fallback"
+    return "invalid_schema_rbc_fallback"
+
+
 class SafetyGuardrails:
     """Stateful multi-layer supervisory safety filter."""
 
@@ -121,6 +130,7 @@ class SafetyGuardrails:
         sim_time_s: Optional[float] = None,
         hour_of_day: Optional[float] = None,
         fallback_setpoint: Any = None,
+        fallback_reason: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Validate and filter a proposed supervisory setpoint through all layers."""
         reasons: List[str] = []
@@ -158,11 +168,11 @@ class SafetyGuardrails:
             parsed_occ = _parse_finite_float(occupancy)
             resolved_occupied = parsed_occ is not None and parsed_occ > 0.0
 
-        # --- Layer 4: Schema & Finite Check -> Deterministic RBC Fallback ---
+        # Layer 4: validate finite float or fall back deterministically to CustomRBC
         parsed_raw = _parse_finite_float(raw_setpoint)
         if parsed_raw is None:
             used_fallback = True
-            reasons.append("invalid_schema_rbc_fallback")
+            reasons.append(_resolve_layer4_reason(fallback_reason))
             safe_temp = self._compute_fallback(
                 fallback_setpoint=fallback_setpoint,
                 sim_time_s=sim_time_s,
@@ -318,6 +328,14 @@ if __name__ == "__main__":
         assert r_bad["used_fallback"] is True
         assert "invalid_schema_rbc_fallback" in r_bad["reasons"]
         assert r_bad["safe_setpoint"] == 21.5
+
+    # Verify explicit API error and timeout Layer 4 fallback tags
+    g.reset()
+    r_api_err = g.validate(None, hour_of_day=22.0, current_price=0.20, current_temp_c=20.5, fallback_reason="api_error")
+    assert r_api_err["used_fallback"] is True and "api_error_rbc_fallback" in r_api_err["reasons"]
+    g.reset()
+    r_api_to = g.validate(None, hour_of_day=22.0, current_price=0.20, current_temp_c=20.5, fallback_reason="api_timeout")
+    assert r_api_to["used_fallback"] is True and "api_timeout_rbc_fallback" in r_api_to["reasons"]
 
     # 3. Input sensor sanity check (NaN, Inf, bool, -50°C, 95°C) -> deterministic RBC fallback
     for bad_temp in [float("nan"), float("inf"), True, -50.0, 95.0]:

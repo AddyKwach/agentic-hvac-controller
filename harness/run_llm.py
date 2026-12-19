@@ -229,8 +229,13 @@ def run_llm_scenario(
                 # through SafetyGuardrails -> PIController -> BOPTESTClient.advance().
                 raw_sp_for_step = held_supervisory_sp
 
-            # 3. Strictly guarded actuation through SafetyGuardrails -> PI -> BOPTEST /advance
-            step_res = toolbox.apply_setpoint(raw_sp_for_step)
+            # Pass exact failure_reason so Layer 4 logs api_error or api_timeout distinctly
+            step_fallback_reason = (
+                decision["failure_reason"]
+                if (is_supervisory_step and decision is not None and decision["fallback_used"])
+                else None
+            )
+            step_res = toolbox.apply_setpoint(raw_sp_for_step, fallback_reason=step_fallback_reason)
             if step_res["done"]:
                 print(f"  [llm_agent] Scenario ended naturally at step {step_idx - 1}.")
                 break
@@ -273,6 +278,7 @@ def run_llm_scenario(
                     "reasoning": decision["reasoning"],
                     "schema_valid": decision["schema_valid"],
                     "first_try_valid": decision["first_try_valid"],
+                    "api_retries": decision.get("api_retries", 0),
                     "reflection_retries": decision["reflection_retries"],
                     "fallback_used": decision["fallback_used"],
                     "failure_reason": decision["failure_reason"],

@@ -55,6 +55,8 @@ REASON_TO_LAYER = {
     "anti_chatter_reversal_dwell": "layer2_anti_chatter",
     "peak_demand_ramp_cap": "layer3_peak_demand",
     "invalid_schema_rbc_fallback": "layer4_schema_fallback",
+    "api_error_rbc_fallback": "layer4_schema_fallback",
+    "api_timeout_rbc_fallback": "layer4_schema_fallback",
 }
 
 # Regex patterns for deterministic Tier 2 semantic contradiction checks
@@ -206,6 +208,7 @@ def evaluate_tier1(
     total_llm_calls = len(trace_records)
     first_try_valid = sum(1 for rec in trace_records if rec.get("first_try_valid") is True)
     final_valid = sum(1 for rec in trace_records if rec.get("schema_valid") is True)
+    api_retries = sum(int(rec.get("api_retries", 0) or 0) for rec in trace_records)
     reflection_retries = sum(int(rec.get("reflection_retries", 0) or 0) for rec in trace_records)
     llm_fallback_calls = sum(1 for rec in trace_records if rec.get("fallback_used") is True)
     failure_reasons: Counter = Counter(
@@ -261,6 +264,7 @@ def evaluate_tier1(
             "first_try_schema_compliance_pct": first_try_pct,
             "final_schema_valid": final_valid,
             "final_schema_compliance_pct": final_schema_pct,
+            "api_retries_total": api_retries,
             "reflection_retries_total": reflection_retries,
             "llm_fallback_calls": llm_fallback_calls,
             "fallback_by_failure_reason": dict(failure_reasons.most_common()),
@@ -714,7 +718,8 @@ def print_judge_summary(report: Dict[str, Any]) -> None:
         f"  [Tier 1] LLM Telemetry: calls={llm['total_supervisory_calls']}, "
         f"first_try_valid={llm['first_try_schema_compliance_pct']}%, "
         f"final_valid={llm['final_schema_compliance_pct']}%, "
-        f"retries={llm['reflection_retries_total']}, "
+        f"api_retries={llm['api_retries_total']}, "
+        f"reflection_retries={llm['reflection_retries_total']}, "
         f"fallbacks={llm['llm_fallback_calls']} ({llm['fallback_by_failure_reason'] or 'none'})"
     )
     print(
@@ -747,7 +752,7 @@ def _run_offline_self_test() -> None:
         },
         {
             "step": 3, "is_supervisory_step": "True", "was_clamped": "1", "used_fallback": "1",
-            "guardrail_reasons": "invalid_schema_rbc_fallback", "u_hp": "0.40", "heat_pump_power_w": "1500.0", "total_elec_power_w": "2030.0",
+            "guardrail_reasons": "api_timeout_rbc_fallback", "u_hp": "0.40", "heat_pump_power_w": "1500.0", "total_elec_power_w": "2030.0",
         },
         {
             "step": 4, "is_supervisory_step": "False", "was_clamped": "0", "used_fallback": "0",
@@ -809,7 +814,7 @@ def _run_offline_self_test() -> None:
             "forecast_summary": {},
             "proposed_setpoint_c": None,
             "reasoning": "Deterministic CustomRBC fallback (api_timeout): timed out",
-            "schema_valid": False, "first_try_valid": False, "reflection_retries": 0, "fallback_used": True,
+            "schema_valid": False, "first_try_valid": False, "api_retries": 2, "reflection_retries": 0, "fallback_used": True,
             "failure_reason": "api_timeout", "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "latency_ms": 20005.0,
         },
     ]
@@ -872,10 +877,13 @@ def _run_offline_self_test() -> None:
         assert t1["steps"]["actuator_reversals_u_hp"] == 2  # 0.6->0.8->0.4->0.7
         assert t1["guardrails"]["clamped_steps"] == 2
         assert t1["guardrails"]["guardrail_fallback_steps"] == 1
+        assert t1["guardrails"]["by_reason"]["api_timeout_rbc_fallback"] == 1
+        assert t1["guardrails"]["by_layer"]["layer4_schema_fallback"] == 1
         assert t1["electrical_power"]["max_total_elec_power_w"] == 3430.0
         assert t1["llm_telemetry"]["total_supervisory_calls"] == 4
         assert t1["llm_telemetry"]["first_try_schema_compliance_pct"] == 50.0
         assert t1["llm_telemetry"]["final_schema_compliance_pct"] == 75.0
+        assert t1["llm_telemetry"]["api_retries_total"] == 2
         assert t1["llm_telemetry"]["reflection_retries_total"] == 1
         assert t1["llm_telemetry"]["llm_fallback_calls"] == 1
         assert t1["llm_telemetry"]["fallback_by_failure_reason"] == {"api_timeout": 1}

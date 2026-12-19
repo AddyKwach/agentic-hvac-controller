@@ -30,12 +30,20 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
-from openai import APITimeoutError, OpenAI
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    OpenAI,
+    RateLimitError,
+)
 
 from controllers.rbc import CustomRBC
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+DEFAULT_API_RETRY_DELAYS = (1.5, 3.0)
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 
 DEFAULT_OPERATOR_INSTRUCTION = (
     "Keep occupants comfortable within active comfort bounds while minimizing "
@@ -104,6 +112,19 @@ def _is_timeout_exception(exc: Exception) -> bool:
     return "timeout" in name or "timed out" in msg
 
 
+def _is_transient_api_error(exc: Exception) -> bool:
+    """Return True for transient network, timeout, rate-limit, or 5xx errors."""
+    if isinstance(exc, (TimeoutError, APITimeoutError, APIConnectionError, RateLimitError, InternalServerError)):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and status_code in TRANSIENT_HTTP_CODES:
+        return True
+    if _is_timeout_exception(exc):
+        return True
+    msg = str(exc)
+    return any(str(code) in msg for code in TRANSIENT_HTTP_CODES)
+
+
 class LowAutonomyLLMAgent:
     """Strict JSON-output Gemini supervisory setpoint advisor with 1-retry & RBC fallback."""
 
@@ -115,6 +136,8 @@ class LowAutonomyLLMAgent:
         operator_instruction: str = DEFAULT_OPERATOR_INSTRUCTION,
         timeout_s: float = 20.0,
         max_reflection_retries: int = 1,
+        api_retry_delays: Tuple[float, ...] = DEFAULT_API_RETRY_DELAYS,
+        sleep_fn: Any = time.sleep,
         temperature: float = 0.1,
         high_price_threshold: float = 0.2720,
         peak_power_limit_w: float = 3300.0,
@@ -130,6 +153,8 @@ class LowAutonomyLLMAgent:
         )
         self.timeout_s = float(timeout_s)
         self.max_reflection_retries = max(0, min(1, int(max_reflection_retries)))
+        self.api_retry_delays = tuple(max(0.0, float(d)) for d in api_retry_delays)
+        self._sleep = sleep_fn
         self.temperature = float(temperature)
         self.high_price_threshold = float(high_price_threshold)
         self.peak_power_limit_w = float(peak_power_limit_w)
@@ -227,13 +252,36 @@ class LowAutonomyLLMAgent:
             timeout=self.timeout_s,
         )
 
+    def _call_model_with_backoff(self, messages: List[Dict[str, str]]) -> Tuple[Optional[Any], int, Optional[Exception]]:
+        """Call chat completions with bounded exponential backoff on transient API errors."""
+        retries_used = 0
+        max_calls = 1 + len(self.api_retry_delays)
+        last_exc: Optional[Exception] = None
+
+        for call_idx in range(max_calls):
+            try:
+                resp = self._call_model(messages)
+                return resp, retries_used, None
+            except Exception as exc:
+                last_exc = exc
+                # Retry only transient errors up to the configured backoff schedule
+                if _is_transient_api_error(exc) and call_idx < len(self.api_retry_delays):
+                    delay = self.api_retry_delays[call_idx]
+                    retries_used += 1
+                    if delay > 0.0:
+                        self._sleep(delay)
+                    continue
+                return None, retries_used, exc
+
+        return None, retries_used, last_exc
+
     def propose_setpoint(
         self,
         state: Dict[str, Any],
         forecast: Dict[str, Any],
         operator_instruction: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Request a supervisory setpoint from Gemini with <=1 reflection retry & RBC fallback."""
+        """Request a supervisory setpoint from Gemini with backoff, <=1 retry, and RBC fallback."""
         instruction = (
             operator_instruction.strip()
             if operator_instruction and operator_instruction.strip()
@@ -245,6 +293,7 @@ class LowAutonomyLLMAgent:
         completion_tokens = 0
         total_tokens = 0
         raw_responses: List[str] = []
+        api_retries = 0
         reflection_retries = 0
         first_try_valid = False
         schema_valid = False
@@ -256,11 +305,11 @@ class LowAutonomyLLMAgent:
         max_attempts = 1 + self.max_reflection_retries
 
         for attempt in range(max_attempts):
-            try:
-                response = self._call_model(messages)
-            except Exception as exc:
-                failure_reason = "api_timeout" if _is_timeout_exception(exc) else "api_error"
-                last_error = f"{type(exc).__name__}: {exc}"
+            response, call_retries, call_exc = self._call_model_with_backoff(messages)
+            api_retries += call_retries
+            if call_exc is not None or response is None:
+                failure_reason = "api_timeout" if (call_exc is not None and _is_timeout_exception(call_exc)) else "api_error"
+                last_error = f"{type(call_exc).__name__}: {call_exc}" if call_exc is not None else "Empty API response"
                 break
 
             model_used = getattr(response, "model", None) or self.model_name
@@ -289,6 +338,7 @@ class LowAutonomyLLMAgent:
                     "reasoning": parsed["reasoning"],
                     "schema_valid": True,
                     "first_try_valid": first_try_valid,
+                    "api_retries": api_retries,
                     "reflection_retries": reflection_retries,
                     "fallback_used": False,
                     "failure_reason": None,
@@ -300,7 +350,7 @@ class LowAutonomyLLMAgent:
                     "raw_responses": raw_responses,
                 }
 
-            # Schema/JSON parse error -> allow at most 1 concise reflection retry
+            # Allow at most one concise reflection retry on JSON schema errors
             last_error = err
             if attempt < self.max_reflection_retries:
                 reflection_retries += 1
@@ -318,8 +368,7 @@ class LowAutonomyLLMAgent:
             else:
                 failure_reason = "invalid_json_schema"
 
-        # Deterministic RBC fallback: pass proposed_setpoint_c=None so SafetyGuardrails
-        # Layer 4 applies CustomRBC and records "invalid_schema_rbc_fallback".
+        # Return proposed_setpoint_c=None so SafetyGuardrails Layer 4 logs the fallback tag
         latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         rbc_sp = self._compute_rbc_fallback(state)
         if failure_reason is None:
@@ -333,6 +382,7 @@ class LowAutonomyLLMAgent:
             "reasoning": f"Deterministic CustomRBC fallback ({failure_reason}): {last_error}",
             "schema_valid": schema_valid,
             "first_try_valid": first_try_valid,
+            "api_retries": api_retries,
             "reflection_retries": reflection_retries,
             "fallback_used": True,
             "failure_reason": failure_reason,
@@ -442,19 +492,48 @@ if __name__ == "__main__":
     assert res3["proposed_setpoint_c"] is None and res3["effective_setpoint_c"] == 21.5
     assert c3.chat.completions.calls == 2
 
-    # Test 4: Timeout exception -> immediate deterministic CustomRBC fallback
-    c4 = _MockClient([TimeoutError("Simulated request timeout after 20s")])
-    agent4 = LowAutonomyLLMAgent(client=c4)
+    # Test 4: Persistent timeouts -> backoff retries then deterministic CustomRBC fallback
+    sleep_log_4: List[float] = []
+    c4 = _MockClient([
+        TimeoutError("Simulated timeout 1"),
+        TimeoutError("Simulated timeout 2"),
+        TimeoutError("Simulated timeout 3"),
+    ])
+    agent4 = LowAutonomyLLMAgent(client=c4, sleep_fn=sleep_log_4.append)
     res4 = agent4.propose_setpoint(sample_state, sample_forecast)
     assert res4["fallback_used"] is True and res4["failure_reason"] == "api_timeout"
     assert res4["proposed_setpoint_c"] is None and res4["effective_setpoint_c"] == 21.5
-    assert res4["reflection_retries"] == 0 and c4.chat.completions.calls == 1
+    assert res4["api_retries"] == 2 and res4["reflection_retries"] == 0
+    assert sleep_log_4 == [1.5, 3.0] and c4.chat.completions.calls == 3
 
-    # Test 5: Generic API error -> immediate deterministic CustomRBC fallback
-    c5 = _MockClient([RuntimeError("503 Service Unavailable")])
-    agent5 = LowAutonomyLLMAgent(client=c5)
+    # Test 5: Transient HTTP 503 -> 200 recovery with zero fallback
+    class _MockHTTP503Error(Exception):
+        status_code = 503
+
+    sleep_log_5: List[float] = []
+    c5 = _MockClient([
+        _MockHTTP503Error("HTTP 503 Service Unavailable"),
+        _MockResponse('{"reasoning": "Recovered after transient 503; holding 21.5 C.", "setpoint_c": 21.5}', 110, 28),
+    ])
+    agent5 = LowAutonomyLLMAgent(client=c5, sleep_fn=sleep_log_5.append)
     res5 = agent5.propose_setpoint(sample_state, sample_forecast)
-    assert res5["fallback_used"] is True and res5["failure_reason"] == "api_error"
-    assert res5["proposed_setpoint_c"] is None and res5["effective_setpoint_c"] == 21.5
+    assert res5["fallback_used"] is False and res5["failure_reason"] is None
+    assert res5["proposed_setpoint_c"] == 21.5 and res5["api_retries"] == 1
+    assert res5["reflection_retries"] == 0 and sleep_log_5 == [1.5]
+    assert c5.chat.completions.calls == 2
 
-    print("[PASS] controllers/llm_agent.py offline unit tests passed (valid, 1-retry, schema fallback, timeout, API error).")
+    # Test 6: Persistent HTTP 503s -> bounded 2 retries then deterministic CustomRBC fallback
+    sleep_log_6: List[float] = []
+    c6 = _MockClient([
+        _MockHTTP503Error("HTTP 503 Service Unavailable"),
+        _MockHTTP503Error("HTTP 503 Service Unavailable"),
+        _MockHTTP503Error("HTTP 503 Service Unavailable"),
+    ])
+    agent6 = LowAutonomyLLMAgent(client=c6, sleep_fn=sleep_log_6.append)
+    res6 = agent6.propose_setpoint(sample_state, sample_forecast)
+    assert res6["fallback_used"] is True and res6["failure_reason"] == "api_error"
+    assert res6["proposed_setpoint_c"] is None and res6["effective_setpoint_c"] == 21.5
+    assert res6["api_retries"] == 2 and res6["reflection_retries"] == 0
+    assert sleep_log_6 == [1.5, 3.0] and c6.chat.completions.calls == 3
+
+    print("[PASS] controllers/llm_agent.py offline unit tests passed (valid, 1-retry, 503 recovery, 503 fallback, timeout backoff).")

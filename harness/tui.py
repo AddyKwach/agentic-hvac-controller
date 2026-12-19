@@ -80,6 +80,9 @@ def parse_operator_command(raw_input: str) -> OperatorCommand:
     if lower == "/kpi":
         return OperatorCommand(kind="kpi")
 
+    if lower == "/retry":
+        return OperatorCommand(kind="retry")
+
     if lower == "/prompt" or lower.startswith("/prompt "):
         new_prompt = text[len("/prompt"):].strip()
         if not new_prompt:
@@ -102,13 +105,22 @@ def parse_operator_command(raw_input: str) -> OperatorCommand:
             )
         return OperatorCommand(kind="auto", value=hours)
 
+    if text.startswith("/"):
+        return OperatorCommand(
+            kind="invalid",
+            error="Unknown slash command. Use /prompt <text>, /retry, /auto <N>, /kpi, or /quit.",
+        )
+
     # Attempt to parse a finite numeric setpoint override
     try:
         sp = float(text)
     except ValueError:
+        # Treat multi-word plain-English text directly as a new operator prompt
+        if len(text.split()) >= 2:
+            return OperatorCommand(kind="prompt", value=text)
         return OperatorCommand(
             kind="invalid",
-            error="Unrecognized command. Use Enter, <setpoint>, /prompt <text>, /auto <N>, /kpi, or /quit.",
+            error="Unrecognized command. Use Enter, <setpoint>, a plain-English prompt, /retry, /auto <N>, /kpi, or /quit.",
         )
 
     if not math.isfinite(sp):
@@ -120,6 +132,8 @@ def preview_guardrails(
     guardrails: SafetyGuardrails,
     raw_setpoint: Any,
     state: Dict[str, Any],
+    *,
+    fallback_reason: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run a non-mutating 4-layer guardrail preview using a deep clone."""
     # Deep copy protects anti-chatter dwell state and any nested attributes
@@ -135,6 +149,7 @@ def preview_guardrails(
         is_high_tariff=bool(state.get("is_high_tariff", False)),
         current_price=state.get("price_eur_kwh"),
         sim_time_s=state.get("sim_time_s"),
+        fallback_reason=fallback_reason,
     )
 
     if result["used_fallback"]:
@@ -365,7 +380,8 @@ def build_proposal_panel(decision: Dict[str, Any], preview: Dict[str, Any]) -> P
             f"tokens={decision.get('total_tokens', 0)} "
             f"(in={decision.get('prompt_tokens', 0)}, out={decision.get('completion_tokens', 0)})  |  "
             f"latency={float(decision.get('latency_ms', 0.0)):.0f} ms  |  "
-            f"retries={decision.get('reflection_retries', 0)}"
+            f"api_retries={decision.get('api_retries', 0)}  |  "
+            f"schema_retries={decision.get('reflection_retries', 0)}"
         ),
     )
 
@@ -380,11 +396,12 @@ def build_proposal_panel(decision: Dict[str, Any], preview: Dict[str, Any]) -> P
 def build_command_bar() -> Panel:
     """Render the operator command reference strip."""
     cmds = (
-        "[bold green]Enter[/] Approve & step 1h  |  "
+        "[bold green]Enter[/] Approve 1h  |  "
         "[bold yellow]<float>[/] Override SP  |  "
-        "[bold cyan]/prompt <text>[/] Re-prompt KELVIN  |  "
-        "[bold magenta]/auto <N>[/] Run N hours  |  "
-        "[bold blue]/kpi[/] Mid-run KPIs  |  "
+        "[bold cyan]<text> or /prompt <text>[/] Re-prompt  |  "
+        "[bold white]/retry[/] Re-query  |  "
+        "[bold magenta]/auto <N>[/] Auto Nh  |  "
+        "[bold blue]/kpi[/] KPIs  |  "
         "[bold red]/quit[/] Stop & Judge"
     )
     return Panel(cmds, title="[bold]Operator Command Bar[/]", border_style="white", box=box.ROUNDED)
@@ -571,7 +588,12 @@ def run_tui_session(
             forecast = toolbox.get_forecast_and_price(horizon_hours=horizon_hours)
             decision = agent.propose_setpoint(state, forecast)
             raw_sp = _resolve_approval_raw_setpoint(decision)
-            preview = preview_guardrails(toolbox._guardrails, raw_sp, state)
+            preview = preview_guardrails(
+                toolbox._guardrails,
+                raw_sp,
+                state,
+                fallback_reason=decision.get("failure_reason") if decision.get("fallback_used") else None,
+            )
 
             render_dashboard(
                 console,
@@ -617,12 +639,42 @@ def run_tui_session(
                         quit_requested = True
                         break
 
+                    if cmd.kind == "retry":
+                        console.print(f"[cyan]Re-querying {model_name} with active prompt...[/]")
+                        decision = agent.propose_setpoint(state, forecast)
+                        raw_sp = _resolve_approval_raw_setpoint(decision)
+                        preview = preview_guardrails(
+                            toolbox._guardrails,
+                            raw_sp,
+                            state,
+                            fallback_reason=decision.get("failure_reason") if decision.get("fallback_used") else None,
+                        )
+                        render_dashboard(
+                            console,
+                            model_name=model_name,
+                            step_idx=step_idx,
+                            total_steps=total_steps,
+                            state=state,
+                            forecast=forecast,
+                            decision=decision,
+                            preview=preview,
+                            peak_limit_w=peak_power_limit_w,
+                            auto_hours_remaining=0,
+                            clear_screen=False,
+                        )
+                        continue
+
                     if cmd.kind == "prompt":
                         agent.set_operator_instruction(cmd.value)
                         console.print(f"[cyan]Updated operator prompt; re-querying {model_name}...[/]")
                         decision = agent.propose_setpoint(state, forecast, operator_instruction=cmd.value)
                         raw_sp = _resolve_approval_raw_setpoint(decision)
-                        preview = preview_guardrails(toolbox._guardrails, raw_sp, state)
+                        preview = preview_guardrails(
+                            toolbox._guardrails,
+                            raw_sp,
+                            state,
+                            fallback_reason=decision.get("failure_reason") if decision.get("fallback_used") else None,
+                        )
                         render_dashboard(
                             console,
                             model_name=model_name,
@@ -669,8 +721,13 @@ def run_tui_session(
             for sub_idx in range(steps_in_block):
                 is_sup = (sub_idx == 0)
                 step_raw = raw_sp if is_sup else held_sp
+                step_fb_reason = (
+                    decision.get("failure_reason")
+                    if (is_sup and decision.get("fallback_used") and step_raw is None)
+                    else None
+                )
                 try:
-                    step_res = toolbox.apply_setpoint(step_raw)
+                    step_res = toolbox.apply_setpoint(step_raw, fallback_reason=step_fb_reason)
                 except KeyboardInterrupt:
                     auto_hours_remaining = 0
                     quit_requested = True
@@ -708,6 +765,7 @@ def run_tui_session(
                             "reasoning": decision["reasoning"],
                             "schema_valid": decision["schema_valid"],
                             "first_try_valid": decision["first_try_valid"],
+                            "api_retries": decision.get("api_retries", 0),
                             "reflection_retries": decision["reflection_retries"],
                             "fallback_used": decision["fallback_used"],
                             "failure_reason": decision["failure_reason"],
@@ -780,17 +838,22 @@ def run_tui_session(
 
 def run_dry_run_self_test(model_name: str = MODEL_NAME) -> None:
     """Offline self-test verifying command parsing, deepcopy guardrail preview, and Rich panels."""
-    # 1. Verify all 6 operator commands plus invalid inputs
+    # 1. Verify all operator commands including direct plain-English prompts and /retry
     assert parse_operator_command("") == OperatorCommand(kind="approve")
     assert parse_operator_command("   ") == OperatorCommand(kind="approve")
     assert parse_operator_command("21.5") == OperatorCommand(kind="override", value=21.5)
     assert parse_operator_command("/prompt Keep cozy above 21.5 C") == OperatorCommand(
         kind="prompt", value="Keep cozy above 21.5 C"
     )
+    assert parse_operator_command("Keep occupants warm above 22 C tonight") == OperatorCommand(
+        kind="prompt", value="Keep occupants warm above 22 C tonight"
+    )
+    assert parse_operator_command("/retry") == OperatorCommand(kind="retry")
     assert parse_operator_command("/auto 6") == OperatorCommand(kind="auto", value=6)
     assert parse_operator_command("/kpi") == OperatorCommand(kind="kpi")
     assert parse_operator_command("/quit") == OperatorCommand(kind="quit")
     assert parse_operator_command("/prompt").kind == "invalid"
+    assert parse_operator_command("/unknown").kind == "invalid"
     assert parse_operator_command("/auto 0").kind == "invalid"
     assert parse_operator_command("nan").kind == "invalid"
     assert parse_operator_command("nonsense").kind == "invalid"
@@ -838,6 +901,12 @@ def run_dry_run_self_test(model_name: str = MODEL_NAME) -> None:
     prev_fb = preview_guardrails(guardrails, None, sample_state)
     assert prev_fb["status"] == "RBC FALLBACK" and prev_fb["used_fallback"] is True
     assert "invalid_schema_rbc_fallback" in prev_fb["reasons"]
+
+    prev_fb_api = preview_guardrails(guardrails, None, sample_state, fallback_reason="api_error")
+    assert prev_fb_api["status"] == "RBC FALLBACK" and "api_error_rbc_fallback" in prev_fb_api["reasons"]
+
+    prev_fb_to = preview_guardrails(guardrails, None, sample_state, fallback_reason="api_timeout")
+    assert prev_fb_to["status"] == "RBC FALLBACK" and "api_timeout_rbc_fallback" in prev_fb_to["reasons"]
 
     # Confirm original guardrails dwell state and nested counter remained completely untouched
     assert guardrails._last_direction == dir_before
