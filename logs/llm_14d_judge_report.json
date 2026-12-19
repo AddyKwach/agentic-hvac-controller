@@ -1,0 +1,391 @@
+{
+  "artifacts": {
+    "csv_path": "logs/llm_14d.csv",
+    "trace_path": "logs/llm_14d_trace.jsonl",
+    "report_path": "logs/llm_14d_judge_report.json"
+  },
+  "tier1_deterministic_verifier": {
+    "official_kpis": {
+      "tdis_tot": 6.584115,
+      "ener_tot": 3.290996,
+      "cost_tot": 0.850691,
+      "pele_tot": 0.019719,
+      "emis_tot": 0.549596,
+      "idis_tot": 0.0,
+      "pgas_tot": null,
+      "pdih_tot": null,
+      "time_rat": 0.000778
+    },
+    "steps": {
+      "total_steps": 1344,
+      "supervisory_steps": 336,
+      "actuator_reversals_u_hp": 261
+    },
+    "guardrails": {
+      "clamped_steps": 108,
+      "clamped_rate_pct": 8.04,
+      "guardrail_fallback_steps": 78,
+      "by_reason": {
+        "api_error_rbc_fallback": 78,
+        "anti_chatter_deadband_hold": 20,
+        "below_occupancy_comfort_bound": 10,
+        "exceeded_max_ramp_down": 4,
+        "exceeded_max_ramp_up": 3
+      },
+      "by_layer": {
+        "layer4_schema_fallback": 78,
+        "layer2_anti_chatter": 20,
+        "layer1_thermal_comfort_ramp": 16
+      }
+    },
+    "electrical_power": {
+      "max_total_elec_power_w": 3807.21,
+      "p90_total_elec_power_w": 3377.8,
+      "median_total_elec_power_w": 2421.8,
+      "max_heat_pump_power_w": 3276.5
+    },
+    "llm_telemetry": {
+      "total_supervisory_calls": 336,
+      "first_try_schema_valid": 258,
+      "first_try_schema_compliance_pct": 76.79,
+      "final_schema_valid": 258,
+      "final_schema_compliance_pct": 76.79,
+      "api_retries_total": 198,
+      "reflection_retries_total": 0,
+      "llm_fallback_calls": 78,
+      "fallback_by_failure_reason": {
+        "api_error": 78
+      },
+      "latency_ms": {
+        "mean_ms": 2301.16,
+        "median_ms": 966.87,
+        "p95_ms": 5754.78,
+        "max_ms": 12581.94
+      },
+      "tokens": {
+        "prompt_tokens": 339602,
+        "completion_tokens": 16500,
+        "total_tokens": 356102
+      }
+    }
+  },
+  "tier2_semantic_auditor": {
+    "deterministic_audit": {
+      "audited_records": 258,
+      "skipped_fallback_records": 78,
+      "passed_records": 235,
+      "flagged_records": 23,
+      "semantic_pass_rate_pct": 91.09,
+      "flags_by_category": {
+        "action_reasoning_mismatch": 9,
+        "tariff_contradiction": 7,
+        "occupancy_contradiction": 6,
+        "comfort_bound_violation": 1
+      },
+      "flagged_steps": [
+        {
+          "step": 29,
+          "hour_of_day": 7.0,
+          "proposed_setpoint_c": 21.8,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2641 < 0.2720 EUR/kWh."
+            }
+          ]
+        },
+        {
+          "step": 53,
+          "hour_of_day": 13.0,
+          "proposed_setpoint_c": 20.0,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2563 < 0.2720 EUR/kWh."
+            }
+          ]
+        },
+        {
+          "step": 141,
+          "hour_of_day": 11.0,
+          "proposed_setpoint_c": 20.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "action_reasoning_mismatch",
+              "severity": "high",
+              "detail": "Reasoning describes lowering/setback, but setpoint rose from 20.00 to 20.50 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 297,
+          "hour_of_day": 2.0,
+          "proposed_setpoint_c": 23.6,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2554 < 0.2720 EUR/kWh."
+            }
+          ]
+        },
+        {
+          "step": 413,
+          "hour_of_day": 7.0,
+          "proposed_setpoint_c": 21.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "occupancy_contradiction",
+              "severity": "high",
+              "detail": "Reasoning claims space is unoccupied while Occupancy[1]=5.0 (occupied=True)."
+            }
+          ]
+        },
+        {
+          "step": 437,
+          "hour_of_day": 13.0,
+          "proposed_setpoint_c": 19.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2716 < 0.2720 EUR/kWh."
+            }
+          ]
+        },
+        {
+          "step": 441,
+          "hour_of_day": 14.0,
+          "proposed_setpoint_c": 20.0,
+          "passed": false,
+          "flags": [
+            {
+              "category": "action_reasoning_mismatch",
+              "severity": "high",
+              "detail": "Reasoning describes lowering/setback, but setpoint rose from 19.50 to 20.00 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 445,
+          "hour_of_day": 15.0,
+          "proposed_setpoint_c": 20.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "action_reasoning_mismatch",
+              "severity": "high",
+              "detail": "Reasoning describes lowering/setback, but setpoint rose from 20.00 to 20.50 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 497,
+          "hour_of_day": 4.0,
+          "proposed_setpoint_c": 22.6,
+          "passed": false,
+          "flags": [
+            {
+              "category": "occupancy_contradiction",
+              "severity": "high",
+              "detail": "Reasoning claims space is unoccupied while Occupancy[1]=5.0 (occupied=True)."
+            }
+          ]
+        },
+        {
+          "step": 505,
+          "hour_of_day": 6.0,
+          "proposed_setpoint_c": 23.0,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2636 < 0.2720 EUR/kWh."
+            }
+          ]
+        },
+        {
+          "step": 573,
+          "hour_of_day": 23.0,
+          "proposed_setpoint_c": 21.8,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2650 < 0.2720 EUR/kWh."
+            }
+          ]
+        },
+        {
+          "step": 605,
+          "hour_of_day": 7.0,
+          "proposed_setpoint_c": 23.6,
+          "passed": false,
+          "flags": [
+            {
+              "category": "occupancy_contradiction",
+              "severity": "high",
+              "detail": "Reasoning claims space is unoccupied while Occupancy[1]=5.0 (occupied=True)."
+            }
+          ]
+        },
+        {
+          "step": 657,
+          "hour_of_day": 20.0,
+          "proposed_setpoint_c": 20.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "comfort_bound_violation",
+              "severity": "high",
+              "detail": "Proposed setpoint 20.50 \u00b0C violates active occupied LowerSetp 21.00 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 737,
+          "hour_of_day": 16.0,
+          "proposed_setpoint_c": 20.0,
+          "passed": false,
+          "flags": [
+            {
+              "category": "action_reasoning_mismatch",
+              "severity": "high",
+              "detail": "Reasoning describes lowering/setback, but setpoint rose from 19.50 to 20.00 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 773,
+          "hour_of_day": 1.0,
+          "proposed_setpoint_c": 22.3,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2606 < 0.2720 EUR/kWh."
+            }
+          ]
+        },
+        {
+          "step": 901,
+          "hour_of_day": 9.0,
+          "proposed_setpoint_c": 21.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "action_reasoning_mismatch",
+              "severity": "high",
+              "detail": "Reasoning describes raising/pre-heating, but setpoint dropped from 21.80 to 21.50 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 1085,
+          "hour_of_day": 7.0,
+          "proposed_setpoint_c": 22.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "occupancy_contradiction",
+              "severity": "high",
+              "detail": "Reasoning claims space is unoccupied while Occupancy[1]=5.0 (occupied=True)."
+            }
+          ]
+        },
+        {
+          "step": 1109,
+          "hour_of_day": 13.0,
+          "proposed_setpoint_c": 20.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "action_reasoning_mismatch",
+              "severity": "high",
+              "detail": "Reasoning describes lowering/setback, but setpoint rose from 20.00 to 20.50 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 1145,
+          "hour_of_day": 22.0,
+          "proposed_setpoint_c": 21.8,
+          "passed": false,
+          "flags": [
+            {
+              "category": "action_reasoning_mismatch",
+              "severity": "high",
+              "detail": "Reasoning describes lowering/setback, but setpoint rose from 21.50 to 21.80 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 1181,
+          "hour_of_day": 7.0,
+          "proposed_setpoint_c": 22.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "occupancy_contradiction",
+              "severity": "high",
+              "detail": "Reasoning claims space is unoccupied while Occupancy[1]=5.0 (occupied=True)."
+            }
+          ]
+        },
+        {
+          "step": 1205,
+          "hour_of_day": 13.0,
+          "proposed_setpoint_c": 20.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "action_reasoning_mismatch",
+              "severity": "high",
+              "detail": "Reasoning describes lowering/setback, but setpoint rose from 20.00 to 20.50 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 1245,
+          "hour_of_day": 23.0,
+          "proposed_setpoint_c": 22.3,
+          "passed": false,
+          "flags": [
+            {
+              "category": "action_reasoning_mismatch",
+              "severity": "high",
+              "detail": "Reasoning describes lowering/setback, but setpoint rose from 21.80 to 22.30 \u00b0C."
+            }
+          ]
+        },
+        {
+          "step": 1277,
+          "hour_of_day": 7.0,
+          "proposed_setpoint_c": 22.3,
+          "passed": false,
+          "flags": [
+            {
+              "category": "occupancy_contradiction",
+              "severity": "high",
+              "detail": "Reasoning claims space is unoccupied while Occupancy[1]=5.0 (occupied=True)."
+            }
+          ]
+        }
+      ]
+    },
+    "llm_audit": {
+      "enabled": false
+    }
+  }
+}
