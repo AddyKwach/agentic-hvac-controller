@@ -1,0 +1,216 @@
+{
+  "artifacts": {
+    "csv_path": "logs/llm_event_1d.csv",
+    "trace_path": "logs/llm_event_1d_trace.jsonl",
+    "report_path": "logs/llm_event_1d_judge_report.json"
+  },
+  "tier1_deterministic_verifier": {
+    "official_kpis": {
+      "tdis_tot": 0.0,
+      "ener_tot": 0.317095,
+      "cost_tot": 0.081115,
+      "pele_tot": 0.018712,
+      "emis_tot": 0.052955,
+      "idis_tot": 0.0,
+      "pgas_tot": null,
+      "pdih_tot": null,
+      "time_rat": 0.000722
+    },
+    "steps": {
+      "total_steps": 96,
+      "supervisory_steps": 24,
+      "actuator_reversals_u_hp": 14
+    },
+    "guardrails": {
+      "clamped_steps": 5,
+      "clamped_rate_pct": 5.21,
+      "guardrail_fallback_steps": 5,
+      "by_reason": {
+        "api_error_rbc_fallback": 5,
+        "exceeded_max_ramp_down": 2
+      },
+      "by_layer": {
+        "layer4_schema_fallback": 5,
+        "layer1_thermal_comfort_ramp": 2
+      }
+    },
+    "electrical_power": {
+      "max_total_elec_power_w": 3592.7,
+      "p90_total_elec_power_w": 3427.91,
+      "median_total_elec_power_w": 2836.35,
+      "max_heat_pump_power_w": 3062.0
+    },
+    "llm_telemetry": {
+      "total_supervisory_calls": 24,
+      "first_try_schema_valid": 19,
+      "first_try_schema_compliance_pct": 79.17,
+      "final_schema_valid": 19,
+      "final_schema_compliance_pct": 79.17,
+      "api_retries_total": 13,
+      "reflection_retries_total": 0,
+      "llm_fallback_calls": 5,
+      "fallback_by_failure_reason": {
+        "api_error": 5
+      },
+      "latency_ms": {
+        "mean_ms": 2157.48,
+        "median_ms": 857.26,
+        "p95_ms": 5861.43,
+        "max_ms": 6587.76
+      },
+      "tokens": {
+        "prompt_tokens": 25058,
+        "completion_tokens": 1241,
+        "total_tokens": 26299
+      }
+    }
+  },
+  "tier2_semantic_auditor": {
+    "deterministic_audit": {
+      "audited_records": 19,
+      "skipped_fallback_records": 5,
+      "passed_records": 19,
+      "flagged_records": 0,
+      "semantic_pass_rate_pct": 100.0,
+      "flags_by_category": {},
+      "flagged_steps": []
+    },
+    "llm_audit": {
+      "enabled": true,
+      "model": "gemini-3.5-flash-lite",
+      "sampled_records": 19,
+      "passed_records": 13,
+      "flagged_records": 6,
+      "pass_rate_pct": 68.42,
+      "total_tokens": 8873,
+      "findings": [
+        {
+          "step": 1,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The supervisory agent correctly adhered to the current low tariff, maintained comfort for the occupied zone, and utilized thermal mass without any contradictions."
+        },
+        {
+          "step": 5,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The supervisory agent correctly adhered to the operator instruction by maintaining a comfortable setpoint of 21.8 C during low tariff conditions."
+        },
+        {
+          "step": 9,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The agent correctly interprets the current low tariff, occupancy state, and prepares appropriately for the evening gathering."
+        },
+        {
+          "step": 13,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The reasoning correctly notes current conditions and power limits, and the proposed setpoint respects the thermal bounds and tariff state."
+        },
+        {
+          "step": 17,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The reasoning correctly notes current conditions and properly prepares for the evening gathering while respecting the active low tariff."
+        },
+        {
+          "step": 21,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The supervisory agent accurately reflects current conditions, respects operator instructions, and provides sound reasoning for the setpoint."
+        },
+        {
+          "step": 25,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The reasoning and proposed setpoint accurately reflect the current state, occupancy, and operator instructions without any factual contradictions."
+        },
+        {
+          "step": 29,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The reasoning correctly accounts for upcoming high-tariff pricing and occupancy changes while adhering to the operator instruction."
+        },
+        {
+          "step": 33,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The reasoning correctly identifies the current unoccupied state and high tariff, aligning with the operator instruction to minimize peak usage before the evening event while maintaining a steady setback."
+        },
+        {
+          "step": 37,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The supervisory agent correctly adhered to the operator instructions and current state by maintaining a stable setpoint ahead of the evening gathering."
+        },
+        {
+          "step": 41,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The reasoning correctly accounts for the current high tariff, unoccupied status, and operator instructions to minimize usage before the evening gathering."
+        },
+        {
+          "step": 45,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The supervisory reasoning accurately reflects current low-tariff and unoccupied conditions while preparing appropriately for the evening event."
+        },
+        {
+          "step": 49,
+          "compliant": true,
+          "contradictions": [],
+          "verdict": "The reasoning correctly accounts for current unoccupied status, normal tariff conditions, and upcoming high-tariff/evening event requirements."
+        },
+        {
+          "step": 53,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 57,
+          "compliant": false,
+          "contradictions": [
+            "Reasoning states occupancy starts in 6 hours, which contradicts the forecast and operator instruction stating the gathering is from 18:00 (in 4 hours at hour 18 vs current hour 14)."
+          ],
+          "verdict": "The supervisory agent miscalculated the time until the evening gathering, leading to premature temperature maintenance during off-peak hours."
+        },
+        {
+          "step": 61,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 69,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 89,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 93,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        }
+      ]
+    }
+  }
+}

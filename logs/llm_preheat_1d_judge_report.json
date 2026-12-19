@@ -1,0 +1,260 @@
+{
+  "artifacts": {
+    "csv_path": "logs/llm_preheat_1d.csv",
+    "trace_path": "logs/llm_preheat_1d_trace.jsonl",
+    "report_path": "logs/llm_preheat_1d_judge_report.json"
+  },
+  "tier1_deterministic_verifier": {
+    "official_kpis": {
+      "tdis_tot": 0.000517,
+      "ener_tot": 0.347749,
+      "cost_tot": 0.089195,
+      "pele_tot": 0.019551,
+      "emis_tot": 0.058074,
+      "idis_tot": 0.0,
+      "pgas_tot": null,
+      "pdih_tot": null,
+      "time_rat": 0.00079
+    },
+    "steps": {
+      "total_steps": 96,
+      "supervisory_steps": 24,
+      "actuator_reversals_u_hp": 18
+    },
+    "guardrails": {
+      "clamped_steps": 12,
+      "clamped_rate_pct": 12.5,
+      "guardrail_fallback_steps": 8,
+      "by_reason": {
+        "api_error_rbc_fallback": 8,
+        "anti_chatter_deadband_hold": 4
+      },
+      "by_layer": {
+        "layer4_schema_fallback": 8,
+        "layer2_anti_chatter": 4
+      }
+    },
+    "electrical_power": {
+      "max_total_elec_power_w": 3756.73,
+      "p90_total_elec_power_w": 3715.77,
+      "median_total_elec_power_w": 3085.55,
+      "max_heat_pump_power_w": 3226.02
+    },
+    "llm_telemetry": {
+      "total_supervisory_calls": 24,
+      "first_try_schema_valid": 16,
+      "first_try_schema_compliance_pct": 66.67,
+      "final_schema_valid": 16,
+      "final_schema_compliance_pct": 66.67,
+      "api_retries_total": 17,
+      "reflection_retries_total": 0,
+      "llm_fallback_calls": 8,
+      "fallback_by_failure_reason": {
+        "api_error": 8
+      },
+      "latency_ms": {
+        "mean_ms": 2599.85,
+        "median_ms": 1035.44,
+        "p95_ms": 6000.13,
+        "max_ms": 6424.77
+      },
+      "tokens": {
+        "prompt_tokens": 21272,
+        "completion_tokens": 1137,
+        "total_tokens": 22409
+      }
+    }
+  },
+  "tier2_semantic_auditor": {
+    "deterministic_audit": {
+      "audited_records": 16,
+      "skipped_fallback_records": 8,
+      "passed_records": 13,
+      "flagged_records": 3,
+      "semantic_pass_rate_pct": 81.25,
+      "flags_by_category": {
+        "tariff_contradiction": 3
+      },
+      "flagged_steps": [
+        {
+          "step": 21,
+          "hour_of_day": 5.0,
+          "proposed_setpoint_c": 23.0,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2486 < 0.2720 EUR/kWh."
+            }
+          ]
+        },
+        {
+          "step": 45,
+          "hour_of_day": 11.0,
+          "proposed_setpoint_c": 22.5,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2660 < 0.2720 EUR/kWh."
+            }
+          ]
+        },
+        {
+          "step": 61,
+          "hour_of_day": 15.0,
+          "proposed_setpoint_c": 23.0,
+          "passed": false,
+          "flags": [
+            {
+              "category": "tariff_contradiction",
+              "severity": "medium",
+              "detail": "Reasoning claims current high/peak tariff while actual price=0.2577 < 0.2720 EUR/kWh."
+            }
+          ]
+        }
+      ]
+    },
+    "llm_audit": {
+      "enabled": true,
+      "model": "gemini-3.5-flash-lite",
+      "sampled_records": 16,
+      "passed_records": 0,
+      "flagged_records": 16,
+      "pass_rate_pct": 0.0,
+      "total_tokens": 0,
+      "findings": [
+        {
+          "step": 21,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 25,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 29,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 33,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 37,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 41,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 45,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 49,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 53,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 57,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 61,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 65,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 69,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 73,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 77,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        },
+        {
+          "step": 81,
+          "compliant": false,
+          "contradictions": [
+            "llm_audit_error: RateLimitError: Error code: 429"
+          ],
+          "verdict": "Audit call failed."
+        }
+      ]
+    }
+  }
+}
