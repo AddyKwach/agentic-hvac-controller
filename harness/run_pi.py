@@ -1,21 +1,22 @@
-#RUNS OUR CUSTOM INNER-LOOP PI CONTROLLER AND CSV LOGS
-import csv
-import requests
-from controllers.pi_controller import PIController
+# Standalone 24-hour cold-start inner-loop PI runner logging trajectory CSV and BOPTEST KPIs for KELVIN.
 
-pi = PIController(kp=0.5, ki=0.0001, dt_seconds=900)
-setpoint_c = 21.0
+import csv  # Writes step-by-step zone temperature and modulation trajectories to CSV.
+import requests  # Calls local Docker BOPTEST REST endpoints directly during the 24-hour PI run.
+from controllers.pi_controller import PIController  # Imports shared discrete PI controller with anti-windup.
 
-url = "http://127.0.0.1:8000"
-testcase = "bestest_hydronic_heat_pump"
+pi = PIController(kp=0.5, ki=0.0001, dt_seconds=900)  # Inner PI gains matching KELVIN's shared control stack.
+setpoint_c = 21.0  # Constant occupied target temperature (C) for cold-start step response testing.
+
+url = "http://127.0.0.1:8000"  # Local Docker BOPTEST server base URL.
+testcase = "bestest_hydronic_heat_pump"  # Residential hydronic heat pump testcase.
 
 print("Connecting to local BOPTEST...")
-response = requests.post(f"{url}/testcases/{testcase}/select", timeout=45)
+response = requests.post(f"{url}/testcases/{testcase}/select", timeout=45)  # Allocates a fresh BOPTEST worker session.
 testid = response.json()["testid"]
 print(f"Connected! Test ID for {testcase} is: {testid}")
 
 try:
-    # 1. Initialize and grab starting indoor temperature
+    # Initialize at cold-start t=0 with zero warmup and read initial indoor temperature in Celsius.
     init_resp = requests.put(
         f"{url}/initialize/{testid}",
         json={"start_time": 0, "warmup_period": 0},
@@ -23,17 +24,17 @@ try:
     )
     temp_c = init_resp.json()["payload"]["reaTZon_y"] - 273.15
 
-    # 2. Set 15-minute (900 s) step size
+    # Configure BOPTEST discrete control interval to 900 seconds (15 minutes).
     requests.put(
         f"{url}/step/{testid}",
         json={"step": 900},
         timeout=45,
     )
 
-    # 3. Run 24-hour closed-loop PI simulation (96 steps)
+    # Run 24-hour closed-loop PI simulation (96 x 15-minute steps).
     rows = []
     for i in range(96):
-        u = pi.compute(setpoint_c, temp_c)
+        u = pi.compute(setpoint_c, temp_c)  # Compute bounded heat pump modulation u in [0.0, 1.0].
 
         adv = requests.post(
             f"{url}/advance/{testid}",
@@ -47,14 +48,14 @@ try:
             hour = (i + 1) // 4
             print(f"Hour {hour:02d} | Room Temp: {temp_c:.2f} °C | Heat Pump u: {u:.3f}")
 
-    # 4. Save step-by-step trajectory for plots
+    # Persist 24-hour trajectory rows to CSV for downstream PI response plotting.
     with open("logs/pi_baseline.csv", "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["step", "hour", "temp_c", "setpoint_c", "u_hp"])
         writer.writerows(rows)
     print("\nSaved trajectory to logs/pi_baseline.csv")
 
-    # 5. Fetch official KPIs once at the end
+    # Fetch official BOPTEST KPIs once at the end of the 24-hour episode.
     reply = requests.get(f"{url}/kpi/{testid}", timeout=45)
     kpis = reply.json()["payload"]
 
@@ -63,5 +64,6 @@ try:
         print(f"  {key}: {value}")
 
 finally:
+    # Always stop the Docker BOPTEST worker to prevent leaked FMU containers.
     requests.put(f"{url}/stop/{testid}", timeout=45)
     print(f"\nTest case {testcase} stopped successfully for test id:", testid)

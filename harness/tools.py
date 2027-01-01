@@ -1,34 +1,18 @@
-"""Guarded HVAC Tool Interface for the Strictly Low-Autonomy LLM Agent.
+# Strictly guarded three-tool HVAC interface exposing read-only telemetry, forecasts, and Guardrails-to-PI actuation.
 
-Exposes ONLY three read/guarded tools built on the verified Step 0 BOPTEST
-point names (`bestest_hydronic_heat_pump`, dt = 900 s):
-  1. `get_zone_state()`            : Read-only normalized zone/outdoor/power/tariff/occupancy state.
-  2. `get_forecast_and_price()`    : Read-only deterministic forecast over `horizon_hours` (default 6 h).
-  3. `apply_setpoint(raw_setpoint)`: Routes proposed setpoint strictly through
-                                     4-layer `SafetyGuardrails` -> `PIController` -> `BOPTESTClient.advance()`.
+from __future__ import annotations  # Enables deferred evaluation of type annotations across toolbox methods.
 
-Security boundary:
-  - No raw heat-pump compressor override (`oveHeaPumY_u`) is exposed.
-  - No direct `BOPTESTClient.advance()` pass-through is exposed.
-  - No code execution (`exec`/`eval`) tool exists anywhere in this module.
+import math  # Validates finite electricity tariff values before threshold comparisons.
+from typing import Any, Dict, List, Optional  # Provides static type hints for tool schemas and step results.
 
-Run offline self-test from project root:
-  .\\venv\\Scripts\\python.exe -m harness.tools
-"""
-
-from __future__ import annotations
-
-import math
-from typing import Any, Dict, List, Optional
-
-from controllers.guardrails import SafetyGuardrails
-from controllers.pi_controller import PIController
-from controllers.rbc import CustomRBC
-from harness.boptest_client import (
-    BOPTESTClient,
-    DEFAULT_FORECAST_CONTEXT_POINTS,
-    kelvin_to_celsius,
-    parse_state,
+from controllers.guardrails import SafetyGuardrails  # Enforces the shared 4-layer safety filter before actuation.
+from controllers.pi_controller import PIController  # Translates approved setpoints into heat pump modulation u.
+from controllers.rbc import CustomRBC  # Provides deterministic Layer 4 fallback inside the shared guardrails.
+from harness.boptest_client import (  # Imports BOPTEST client, forecast channels, and telemetry normalization helpers.
+    BOPTESTClient,  # Communicates with the local Docker BOPTEST server for forecasts and stepping.
+    DEFAULT_FORECAST_CONTEXT_POINTS,  # Standard weather, occupancy, and comfort bound forecast point names.
+    kelvin_to_celsius,  # Converts Kelvin temperature forecast series to degrees Celsius.
+    parse_state,  # Normalizes raw BOPTEST measurements into Celsius, Watts, and tariff fields.
 )
 
 STEP_SECONDS = 900
@@ -36,11 +20,11 @@ DEFAULT_HIGH_PRICE_THRESHOLD = 0.2720
 DEFAULT_PEAK_POWER_LIMIT_W = 3300.0
 
 
+# Strict three-tool wrapper around BOPTESTClient, SafetyGuardrails, and PIController preventing raw actuator access.
 class HVACToolbox:
-    """Strict three-tool wrapper around BOPTESTClient + Guardrails + PI."""
-
     ALLOWED_TOOLS = ("get_zone_state", "get_forecast_and_price", "apply_setpoint")
 
+    # Initializes the BOPTEST client wrapper, shared safety guardrails, inner PI loop, and deterministic RBC fallback.
     def __init__(
         self,
         client: BOPTESTClient,
@@ -59,7 +43,7 @@ class HVACToolbox:
         self.price_threshold = float(price_threshold)
         self.peak_power_limit_w = float(peak_power_limit_w)
 
-        # Shared Batch 1 control & safety stack (deterministic CustomRBC fallback)
+        # Shared supervisory safety and inner-loop PI stack with deterministic CustomRBC fallback.
         self._rbc = fallback_rbc if fallback_rbc is not None else CustomRBC(
             occupied_base_c=21.0,
             comfort_margin_c=0.5,
@@ -81,17 +65,17 @@ class HVACToolbox:
         self._last_state: Optional[Dict[str, Any]] = None
 
     @property
+    # Returns the most recent guardrail-approved setpoint in Celsius, or None before step 1.
     def prev_safe_setpoint(self) -> Optional[float]:
-        """Last guardrail-approved setpoint (°C), or None before step 1."""
         return self._prev_safe_setpoint
 
     @property
+    # Exposes the current inner-loop PI integral state read-only for trajectory logging.
     def pi_integral(self) -> float:
-        """Current inner-loop PI integral state (read-only for logging)."""
         return float(self._pi.integral)
 
+    # Normalizes raw BOPTEST measurements and current forecast context into the agent telemetry schema.
     def _build_state(self, obs: Dict[str, Any], fc: Optional[Dict[str, List[Any]]]) -> Dict[str, Any]:
-        """Normalize raw BOPTEST observation + current forecast step into tool schema."""
         price_point = getattr(self._client, "price_point_name", "PriceElectricPowerHighlyDynamic")
         parsed = parse_state(obs, fc, price_point=price_point)
         curr_price = parsed["price_eur_kwh"]
@@ -120,21 +104,15 @@ class HVACToolbox:
             "previous_setpoint_c": self._prev_safe_setpoint,
         }
 
-    # ------------------------------------------------------------------
-    # Tool 1: Read-only current zone state
-    # ------------------------------------------------------------------
+    # Tool 1: returns read-only current zone temperature, outdoor temp, HVAC power, bounds, occupancy, and tariff.
     def get_zone_state(self) -> Dict[str, Any]:
-        """Return current zone temperature, outdoor temp, HVAC power, bounds, occupancy, and tariff."""
         fc = self._client.get_current_forecast_context(interval=self.step_seconds)
         state = self._build_state(self._current_obs, fc)
         self._last_state = state
         return dict(state)
 
-    # ------------------------------------------------------------------
-    # Tool 2: Read-only deterministic forecast & electricity prices
-    # ------------------------------------------------------------------
+    # Tool 2: queries BOPTEST /forecast for upcoming outdoor temperature, comfort bounds, occupancy, and tariffs.
     def get_forecast_and_price(self, horizon_hours: float = 6.0) -> Dict[str, Any]:
-        """Query PUT /forecast for upcoming outdoor temp, comfort bounds, occupancy, and tariffs."""
         horizon_h = max(0.25, float(horizon_hours))
         horizon_s = int(round(horizon_h * 3600.0))
         price_point = getattr(self._client, "price_point_name", "PriceElectricPowerHighlyDynamic")
@@ -158,7 +136,7 @@ class HVACToolbox:
         prices = [round(float(v), 5) for v in price_list]
         occupancies = [float(v) for v in occ_list]
 
-        # Summarize upcoming high-tariff windows and occupancy transitions for concise LLM reasoning
+        # Summarize upcoming high-tariff windows and occupancy transitions for concise supervisory reasoning.
         high_tariff_indices = [i for i, p in enumerate(prices) if p >= self.price_threshold]
         next_high_tariff_h = (
             round((high_tariff_indices[0] * self.step_seconds) / 3600.0, 2)
@@ -177,7 +155,7 @@ class HVACToolbox:
                     next_occ_state = occ_bools[idx]
                     break
 
-        # Sample hourly snapshots (+0h, +1h, ..., +horizon_h) to keep prompts token-efficient
+        # Sample hourly snapshots (+0h through +horizon_h) to keep LLM prompts compact and token-efficient.
         steps_per_hour = max(1, int(round(3600.0 / self.step_seconds)))
         hourly_points: List[Dict[str, Any]] = []
         for idx in range(0, n_steps, steps_per_hour):
@@ -219,20 +197,17 @@ class HVACToolbox:
             "hourly_points": hourly_points,
         }
 
-    # ------------------------------------------------------------------
-    # Tool 3: Strictly guarded setpoint actuation
-    # ------------------------------------------------------------------
+    # Tool 3: routes a raw setpoint strictly through SafetyGuardrails -> PIController -> BOPTEST /advance.
     def apply_setpoint(
         self,
         raw_setpoint: Any,
         *,
         fallback_reason: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Route raw setpoint strictly through SafetyGuardrails -> PIController -> BOPTEST /advance."""
         fc = self._client.get_current_forecast_context(interval=self.step_seconds)
         pre_state = self._build_state(self._current_obs, fc)
 
-        # Validate setpoint through shared 4-layer guardrails with explicit Layer 4 tag
+        # Validate proposed setpoint through the shared 4-layer safety guardrails with explicit Layer 4 tag.
         gr = self._guardrails.validate(
             raw_setpoint,
             previous_setpoint=self._prev_safe_setpoint,
@@ -249,10 +224,10 @@ class HVACToolbox:
         safe_sp = gr["safe_setpoint"]
         self._prev_safe_setpoint = safe_sp
 
-        # 2. Shared Inner-Loop PI Controller (Kp=0.5, Ki=0.0001, I_max=10000)
+        # Convert guarded setpoint to heat pump modulation u via shared inner PI controller (Kp=0.5, Ki=0.0001).
         u_hp = self._pi.compute(safe_sp, pre_state["zone_temp_c"])
 
-        # 3. Advance BOPTEST strictly via PI compressor command (LLM never sees or touches u_hp)
+        # Advance BOPTEST strictly via the PI compressor command so the LLM never touches raw actuators.
         next_obs = self._client.advance({"oveHeaPumY_activate": 1, "oveHeaPumY_u": u_hp})
         if next_obs is None:
             return {
@@ -279,16 +254,18 @@ class HVACToolbox:
 
 
 if __name__ == "__main__":
-    # Offline unit verification using a mock BOPTESTClient (zero network/Docker calls)
+    # Mock BOPTEST client enabling offline unit verification without Docker or network calls.
     class _MockBOPTESTClient:
         price_point_name = "PriceElectricPowerHighlyDynamic"
 
+        # Initializes synthetic Day 16 overnight occupied telemetry state.
         def __init__(self) -> None:
-            self.sim_time_s = 1382400.0  # Day 16 00:00 (occupied overnight)
+            self.sim_time_s = 1382400.0  # Day 16 00:00 (occupied overnight).
             self.zone_temp_k = 273.15 + 20.5
             self.last_advance_payload: Optional[Dict[str, Any]] = None
             self.total_power_hp = 2900.0
 
+        # Returns synthetic single-step weather, occupancy, comfort bound, and high-tariff context.
         def get_current_forecast_context(self, interval: int = 900) -> Dict[str, List[Any]]:
             return {
                 "TDryBul": [273.15 + 1.0, 273.15 + 0.8],
@@ -298,6 +275,7 @@ if __name__ == "__main__":
                 self.price_point_name: [0.2800, 0.2750],
             }
 
+        # Returns synthetic multi-step forecast series with an upcoming tariff drop and occupancy exit.
         def get_forecast(self, point_names: List[str], horizon: int = 21600, interval: int = 900) -> Dict[str, List[Any]]:
             n = int(horizon // interval) + 1
             return {
@@ -308,6 +286,7 @@ if __name__ == "__main__":
                 self.price_point_name: [0.2800 if i < 4 else 0.2400 for i in range(n)],
             }
 
+        # Records actuator override payload and advances synthetic zone temperature by one 900-second step.
         def advance(self, u_payload: Dict[str, Any]) -> Dict[str, Any]:
             self.last_advance_payload = dict(u_payload)
             self.sim_time_s += 900.0
@@ -336,7 +315,7 @@ if __name__ == "__main__":
     }
     toolbox = HVACToolbox(mock_client, init_obs)  # type: ignore[arg-type]
 
-    # 1. Verify strictly 3 tool methods and no raw actuator override API
+    # 1. Verify strictly 3 public tool methods and zero raw actuator override APIs.
     public_methods = [
         name for name in dir(toolbox)
         if not name.startswith("_") and callable(getattr(toolbox, name))
@@ -344,38 +323,38 @@ if __name__ == "__main__":
     assert set(public_methods) == set(HVACToolbox.ALLOWED_TOOLS), f"Unexpected methods: {public_methods}"
     assert not hasattr(toolbox, "advance") and not hasattr(toolbox, "set_compressor")
 
-    # 2. Verify Tool 1: get_zone_state()
+    # 2. Verify Tool 1 returns normalized zone temp, outdoor temp, total HVAC power, and tariff flag.
     st = toolbox.get_zone_state()
     assert abs(st["zone_temp_c"] - 20.5) < 1e-4
     assert abs(st["outdoor_temp_c"] - 1.0) < 1e-4
-    assert abs(st["total_elec_power_w"] - 3400.0) < 1e-4  # 2900 + 350 + 150
+    assert abs(st["total_elec_power_w"] - 3400.0) < 1e-4  # 2900 + 350 + 150 W.
     assert st["occupied"] is True and st["lower_setp_c"] == 21.0 and st["is_high_tariff"] is True
 
-    # 3. Verify Tool 2: get_forecast_and_price(horizon_hours=6)
+    # 3. Verify Tool 2 returns 6-hour forecast summary metrics and 7 hourly snapshots (+0h..+6h).
     fc = toolbox.get_forecast_and_price(horizon_hours=6)
     assert fc["horizon_hours"] == 6.0
     assert fc["summary"]["high_tariff_steps"] == 4
     assert fc["summary"]["next_high_tariff_in_hours"] == 0.0
     assert fc["summary"]["next_occupancy_change_in_hours"] == 4.0
     assert fc["summary"]["next_occupancy_state"] is False
-    assert len(fc["hourly_points"]) == 7  # +0h through +6h
+    assert len(fc["hourly_points"]) == 7
 
-    # 4. Verify Tool 3: Layer 4 deterministic fallback on None (e.g., LLM timeout/schema error)
+    # 4. Verify Tool 3 triggers Layer 4 deterministic CustomRBC fallback on None input.
     step1 = toolbox.apply_setpoint(None)
     assert step1["done"] is False
     assert step1["guardrail"]["used_fallback"] is True
     assert "invalid_schema_rbc_fallback" in step1["guardrail"]["reasons"]
-    assert step1["guardrail"]["safe_setpoint"] == 21.0  # Occupied + high tariff -> 21.0°C
+    assert step1["guardrail"]["safe_setpoint"] == 21.0  # Occupied + high tariff -> 21.0 C.
     assert mock_client.last_advance_payload is not None
     assert mock_client.last_advance_payload["oveHeaPumY_activate"] == 1
     assert 0.0 <= mock_client.last_advance_payload["oveHeaPumY_u"] <= 1.0
 
-    # Verify Layer 3 peak demand ramp cap (3400 W >= 3300 W during high tariff)
+    # Verify Layer 3 peak demand ramp cap limits upward jump to +0.5 C when power >= 3300 W under high tariff.
     step2 = toolbox.apply_setpoint(23.0)
     assert step2["guardrail"]["safe_setpoint"] == 21.5
     assert "peak_demand_ramp_cap" in step2["guardrail"]["reasons"]
 
-    # Verify distinct Layer 4 fallback tags for API errors and timeouts
+    # Verify distinct Layer 4 fallback tags for explicit API errors and timeouts.
     step3 = toolbox.apply_setpoint(None, fallback_reason="api_error")
     assert step3["guardrail"]["used_fallback"] is True
     assert "api_error_rbc_fallback" in step3["guardrail"]["reasons"]

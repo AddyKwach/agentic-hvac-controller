@@ -1,32 +1,21 @@
-"""Publication-grade 4-way HVAC controller comparison plotting suite.
+# Publication-grade 300 DPI 4-controller comparison plotter generating Overleaf-ready trajectory and KPI Pareto figures for KELVIN.
 
-Dynamically discovers available 14-day controller CSV logs and official KPI
-JSONs (Built-In RBC, Custom RBC, RC MPC, and KELVIN) and exports crisp 300 DPI
-light-mode figures into docs/figures/ for direct Overleaf inclusion:
-  1. docs/figures/fig_48h_trajectories.png : 48-hour synchronized trajectory zoom
-  2. docs/figures/fig_kpi_pareto_bars.png  : Cost vs. Discomfort Pareto + KPI bars
+from __future__ import annotations  # Enables deferred evaluation of type annotations across plotting helpers.
 
-Run from project root:
-  .\\venv\\Scripts\\python.exe -m harness.plot_comparison
-  .\\venv\\Scripts\\python.exe -m harness.plot_comparison --self-test
-"""
+import argparse  # Parses CLI paths for controller CSVs, KPI JSONs, zoom window, and --self-test mode.
+import csv  # Reads 15-minute benchmark trajectory CSV files into column arrays.
+import json  # Loads official BOPTEST KPIs from mpc_kpis.json or judge_report.json files.
+import os  # Checks log availability and creates docs/figures output directories.
+import tempfile  # Provides isolated temporary output directory during offline --self-test rendering.
+from typing import Any, Dict, List, Optional, Tuple  # Provides static type hints for trajectory and KPI maps.
 
-from __future__ import annotations
+import matplotlib  # Configures headless Agg rendering backend prior to importing pyplot.
 
-import argparse
-import csv
-import json
-import os
-import tempfile
-from typing import Any, Dict, List, Optional, Tuple
+matplotlib.use("Agg")  # Prevents GUI backend failures in headless terminal or CI environments.
+import matplotlib.pyplot as plt  # Constructs and exports 300 DPI light-mode publication figures.
+import numpy as np  # Performs vectorized time-window masking, bar positioning, and synthetic self-test signals.
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
-
-KPI_KEYS = ("tdis_tot", "ener_tot", "cost_tot", "pele_tot", "emis_tot")
+KPI_KEYS = ("tdis_tot", "ener_tot", "cost_tot", "pele_tot", "emis_tot")  # Five primary BOPTEST KPIs plotted.
 KPI_LABELS = {
     "tdis_tot": "Discomfort\n(tdis_tot)",
     "ener_tot": "Energy\n(ener_tot)",
@@ -35,7 +24,7 @@ KPI_LABELS = {
     "emis_tot": "Emissions\n(emis_tot)",
 }
 
-# Verified 14-day official BOPTEST KPIs for the two RBC baselines
+# Verified 14-day official BOPTEST KPIs used as defaults when baseline KPI JSONs are not present separately.
 DEFAULT_BASELINE_KPIS: Dict[str, Dict[str, float]] = {
     "Built-In RBC": {
         "tdis_tot": 8.381693,
@@ -53,6 +42,7 @@ DEFAULT_BASELINE_KPIS: Dict[str, Dict[str, float]] = {
     },
 }
 
+# Consistent color, line style, width, and scatter marker palette across all 4 benchmarked controllers.
 CONTROLLER_STYLE: Dict[str, Dict[str, Any]] = {
     "Built-In RBC": {"color": "#4B5563", "linestyle": "--", "linewidth": 1.6, "marker": "s"},
     "Custom RBC": {"color": "#2563EB", "linestyle": "-", "linewidth": 1.7, "marker": "o"},
@@ -61,8 +51,8 @@ CONTROLLER_STYLE: Dict[str, Dict[str, Any]] = {
 }
 
 
+# Configures crisp white-background matplotlib styling and typography suitable for academic paper figures.
 def _apply_light_style() -> None:
-    """Configure crisp white-background typography suitable for Overleaf figures."""
     plt.rcParams.update(
         {
             "figure.facecolor": "#FFFFFF",
@@ -85,14 +75,14 @@ def _apply_light_style() -> None:
     )
 
 
+# Hides top and right axis borders to keep publication figures uncluttered.
 def _clean_spines(ax: plt.Axes) -> None:
-    """Hide top and right spines for publication clarity."""
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
 
 
+# Loads step-indexed temperature, comfort-bound, occupancy, tariff, and electrical power arrays from a run CSV.
 def load_trajectory_csv(csv_path: str) -> Dict[str, np.ndarray]:
-    """Load time-series arrays from a controller run CSV."""
     cols: Dict[str, List[float]] = {
         "step": [],
         "zone_temp_c": [],
@@ -115,13 +105,13 @@ def load_trajectory_csv(csv_path: str) -> Dict[str, np.ndarray]:
             cols["total_elec_power_w"].append(float(row["total_elec_power_w"]))
 
     out = {k: np.asarray(v, dtype=float) for k, v in cols.items()}
-    # Convert 15-min step index to elapsed simulation hours
+    # Convert 1-based 15-minute step indices into elapsed simulation hours starting at 0.0 h.
     out["elapsed_hours"] = (out["step"] - 1.0) * 0.25
     return out
 
 
+# Extracts the 5 core BOPTEST KPI floats from either a run_mpc JSON or a Dual-Tier Judge report JSON.
 def _extract_kpis_from_json(json_path: str) -> Optional[Dict[str, float]]:
-    """Extract core KPIs from either a run_mpc summary JSON or a judge_report JSON."""
     if not json_path or not os.path.exists(json_path):
         return None
     with open(json_path, "r", encoding="utf-8") as fh:
@@ -138,6 +128,7 @@ def _extract_kpis_from_json(json_path: str) -> Optional[Dict[str, float]]:
     return extracted if len(extracted) == len(KPI_KEYS) else None
 
 
+# Dynamically discovers available 14-day controller CSV logs and official KPI dicts for plotting.
 def discover_controllers(
     *,
     builtin_csv: str = "logs/builtin_rbc_14d.csv",
@@ -150,7 +141,6 @@ def discover_controllers(
     kelvin_kpi_json: Optional[str] = "logs/llm_14d_judge_report.json",
     min_steps_for_14d: int = 192,
 ) -> Tuple[Dict[str, Dict[str, np.ndarray]], Dict[str, Dict[str, float]]]:
-    """Dynamically load whichever controller CSVs and official KPI JSONs are present."""
     trajectories: Dict[str, Dict[str, np.ndarray]] = {}
     kpis: Dict[str, Dict[str, float]] = {}
 
@@ -176,6 +166,7 @@ def discover_controllers(
     return trajectories, kpis
 
 
+# Renders the 4-panel synchronized 48-hour comparison of zone temp, outdoor temp, tariff, and total power at 300 DPI.
 def plot_48h_trajectories(
     trajectories: Dict[str, Dict[str, np.ndarray]],
     output_path: str,
@@ -185,7 +176,6 @@ def plot_48h_trajectories(
     price_threshold: float = 0.2720,
     peak_power_limit_w: float = 3300.0,
 ) -> str:
-    """Plot a 4-panel synchronized 48-hour comparison of temperatures, tariff, and load."""
     if not trajectories:
         raise ValueError("No controller trajectories available for 48-hour trajectory plot.")
 
@@ -194,7 +184,7 @@ def plot_48h_trajectories(
     ref = trajectories[ref_name]
     max_h = float(ref["elapsed_hours"][-1])
 
-    # Clamp start_hour safely when plotting shorter trajectories
+    # Clamp window start safely when plotting trajectories shorter than start_hour + window_hours.
     eff_start = min(float(start_hour), max(0.0, max_h - float(window_hours)))
     eff_end = min(max_h, eff_start + float(window_hours))
 
@@ -208,7 +198,7 @@ def plot_48h_trajectories(
     tout_ref = ref["outdoor_temp_c"][ref_mask]
     price_ref = ref["price_eur_kwh"][ref_mask]
 
-    # Panel 1: Zone temperatures against active occupied comfort envelope
+    # Panel 1: Zone temperatures plotted against the shaded occupied comfort band.
     ax0 = axes[0]
     ax0.fill_between(
         t_ref,
@@ -243,13 +233,13 @@ def plot_48h_trajectories(
     ax0.legend(loc="upper right", ncol=3, frameon=True, facecolor="#FFFFFF", edgecolor="#D1D5DB")
     _clean_spines(ax0)
 
-    # Panel 2: Outdoor dry-bulb temperature
+    # Panel 2: Ambient outdoor dry-bulb temperature profile.
     ax1 = axes[1]
     ax1.plot(t_ref, tout_ref, color="#0284C7", linewidth=1.6)
     ax1.set_ylabel("Outdoor (°C)")
     _clean_spines(ax1)
 
-    # Panel 3: Dynamic electricity price and high-tariff shading
+    # Panel 3: Highly dynamic electricity price step profile with red high-tariff shading above threshold.
     ax2 = axes[2]
     ax2.step(t_ref, price_ref, where="post", color="#7C3AED", linewidth=1.5, label="Highly Dynamic Tariff")
     ax2.axhline(price_threshold, color="#DC2626", linestyle="--", linewidth=1.1, label=f"High-Tariff ({price_threshold:.3f})")
@@ -266,7 +256,7 @@ def plot_48h_trajectories(
     ax2.legend(loc="upper right", ncol=2, frameon=True, facecolor="#FFFFFF", edgecolor="#D1D5DB")
     _clean_spines(ax2)
 
-    # Panel 4: Total electrical HVAC power against Layer 3 peak ceiling
+    # Panel 4: Total HVAC electrical load compared against the Layer 3 peak-demand ceiling.
     ax3 = axes[3]
     for name, traj in trajectories.items():
         mask = (traj["elapsed_hours"] >= eff_start) & (traj["elapsed_hours"] <= eff_end)
@@ -298,11 +288,11 @@ def plot_48h_trajectories(
     return output_path
 
 
+# Renders side-by-side Cost-vs-Discomfort Pareto scatter and Built-In-normalized 5-KPI bar chart at 300 DPI.
 def plot_kpi_pareto_and_bars(
     kpis: Dict[str, Dict[str, float]],
     output_path: str,
 ) -> str:
-    """Plot Cost vs. Discomfort Pareto scatter and Built-In-normalized KPI bar chart."""
     if not kpis:
         raise ValueError("No controller KPI dictionaries available for KPI comparison plot.")
 
@@ -313,7 +303,7 @@ def plot_kpi_pareto_and_bars(
 
     fig, (ax_p, ax_b) = plt.subplots(1, 2, figsize=(12.0, 4.8), gridspec_kw={"width_ratios": [1.0, 1.35]})
 
-    # Left panel: Cost vs. Thermal Discomfort Pareto scatter
+    # Left panel: Operational cost vs thermal discomfort Pareto trade-off scatter.
     for name in names:
         st = CONTROLLER_STYLE.get(name, {"color": "#111827", "marker": "o"})
         x_val = kpis[name]["tdis_tot"]
@@ -337,7 +327,7 @@ def plot_kpi_pareto_and_bars(
     ax_p.margins(x=0.22, y=0.18)
     _clean_spines(ax_p)
 
-    # Right panel: Normalized KPI bar chart (baseline = 1.00)
+    # Right panel: Grouped bar chart normalizing every controller KPI to Built-In RBC = 1.00.
     x_idx = np.arange(len(KPI_KEYS))
     bar_w = min(0.20, 0.78 / max(1, len(names)))
 
@@ -378,8 +368,8 @@ def plot_kpi_pareto_and_bars(
     return output_path
 
 
+# Runs an offline synthetic 4-controller rendering test into a temporary directory to verify both figures.
 def run_self_test() -> None:
-    """Verify both 4-controller plots render cleanly into a temporary directory."""
     steps = np.arange(1, 241, dtype=float)
     hrs = (steps - 1.0) * 0.25
     occ = np.where((hrs % 24.0 < 7.25) | (hrs % 24.0 >= 20.0), 5.0, 0.0)
@@ -388,6 +378,7 @@ def run_self_test() -> None:
     tout = 1.0 + 2.5 * np.sin(2.0 * np.pi * hrs / 24.0)
     price = 0.255 + 0.035 * np.sin(2.0 * np.pi * (hrs - 5.0) / 24.0)
 
+    # Generates one synthetic controller trajectory dict with parameterized temperature bias and power scale.
     def _make_traj(temp_bias: float, p_scale: float) -> Dict[str, np.ndarray]:
         return {
             "step": steps,
@@ -423,6 +414,7 @@ def run_self_test() -> None:
     print("[PASS] harness/plot_comparison.py offline self-test passed (4-way 48h + KPI Pareto/bars verified).")
 
 
+# Parses CLI arguments to either run the offline self-test or export 300 DPI Overleaf figures from logs.
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate Overleaf-ready 4-way HVAC comparison figures.")
     parser.add_argument("--builtin-csv", type=str, default="logs/builtin_rbc_14d.csv")

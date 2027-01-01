@@ -1,30 +1,13 @@
-"""Custom Transparent Rule-Based Controller (RBC) for residential HVAC.
+# Custom forecast-free reactive rule-based supervisory HVAC controller and Layer 4 deterministic fallback for KELVIN.
 
-Strictly reactive and forecast-free supervisory controller designed for the
-residential `bestest_hydronic_heat_pump` test case (occupied overnight/weekends
-with LowerSetp[1]=21.0 °C, unoccupied weekday daytime with LowerSetp[1]=15.0 °C):
+from __future__ import annotations  # Enables deferred evaluation of type annotations.
 
-  - Occupied (active comfort band): tracks `active_lower_setp_c + comfort_margin_c`
-    (21.5 °C) under normal tariffs, and sheds the margin down to `active_lower_setp_c`
-    (21.0 °C) when `current_price >= high_price_threshold` (never violating active
-    LowerSetp comfort bounds).
-  - Unoccupied: holds a moderate slab-preserving setback (`unoccupied_setpoint_c`,
-    19.5 °C) under normal tariffs and sheds by `high_price_setback_c` (-1.0 °C ->
-    18.5 °C) under high tariffs, always floored above `min_safe_setpoint_c` (18.0 °C).
-  - Clock-only fallback (when `occupied` / `active_lower_setp_c` are omitted):
-    uses the residential weekday profile (unoccupied 07:15–19:45, occupied otherwise).
-
-Also serves as the deterministic Layer 4 fallback for SafetyGuardrails.
-"""
-
-from __future__ import annotations
-
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional  # Provides type hints for telemetry arguments and decision payloads.
 
 
+# Computes transparent residential setpoints from current occupancy and static high-tariff shedding with zero forecasts.
 class CustomRBC:
-    """Strictly forecast-free residential reactive RBC with static high-tariff shedding."""
-
+    # Configures occupied targets, unoccupied setback, clock fallback window, and high-tariff shedding thresholds.
     def __init__(
         self,
         occupied_base_c: float = 21.0,
@@ -37,50 +20,51 @@ class CustomRBC:
         high_price_setback_c: float = 1.0,
         high_price_threshold: float = 0.2720,
     ) -> None:
-        self.occupied_base_c = float(occupied_base_c)
-        self.comfort_margin_c = float(comfort_margin_c)
-        self.unoccupied_setpoint_c = float(unoccupied_setpoint_c)
-        self.unoccupied_start_hour = float(unoccupied_start_hour)
-        self.unoccupied_end_hour = float(unoccupied_end_hour)
-        self.min_safe_setpoint_c = float(min_safe_setpoint_c)
-        self.enable_price_setback = bool(enable_price_setback)
-        self.high_price_setback_c = float(high_price_setback_c)
-        self.high_price_threshold = float(high_price_threshold)
+        self.occupied_base_c = float(occupied_base_c)  # Baseline occupied heating floor (21.0 C).
+        self.comfort_margin_c = float(comfort_margin_c)  # Comfort buffer (+0.5 C) held during off-peak occupied hours.
+        self.unoccupied_setpoint_c = float(unoccupied_setpoint_c)  # Moderate slab-preserving setback (19.5 C) while away.
+        self.unoccupied_start_hour = float(unoccupied_start_hour)  # Clock fallback start of weekday unoccupied window (07:15).
+        self.unoccupied_end_hour = float(unoccupied_end_hour)  # Clock fallback end of weekday unoccupied window (20:00).
+        self.min_safe_setpoint_c = float(min_safe_setpoint_c)  # Hard minimum floor matching Guardrails Layer 1A (18.0 C).
+        self.enable_price_setback = bool(enable_price_setback)  # Enables reactive shedding during high-tariff steps.
+        self.high_price_setback_c = float(high_price_setback_c)  # Unoccupied tariff setback magnitude (-1.0 C -> 18.5 C).
+        self.high_price_threshold = float(high_price_threshold)  # Static high-tariff cutoff (0.2720 EUR/kWh).
 
     @staticmethod
+    # Resolves local hour-of-day in [0, 24) from explicit hour_of_day or cumulative BOPTEST sim_time_s.
     def resolve_hour(
         sim_time_s: Optional[float] = None,
         hour_of_day: Optional[float] = None,
     ) -> float:
-        """Resolve local hour-of-day in [0, 24) from hour_of_day or sim_time_s."""
         if hour_of_day is not None:
             return float(hour_of_day) % 24.0
         if sim_time_s is not None:
             return (float(sim_time_s) % 86400.0) / 3600.0
-        # Safe residential fallback (occupied comfort) if no clock is supplied
+        # Defaults to evening occupied comfort (21:00) if no simulation clock is provided.
         return 21.0
 
+    # Returns True when current electricity price meets or exceeds the static high-tariff threshold.
     def is_high_tariff(self, current_price: Optional[float]) -> bool:
-        """Return True when current electricity price meets or exceeds static threshold."""
         if current_price is None:
             return False
         return float(current_price) >= self.high_price_threshold
 
+    # Determines current occupancy strictly from live telemetry flags, active lower setpoint, or fallback clock.
     def _resolve_occupancy(
         self,
         hour: float,
         occupied: Optional[bool],
         active_lower_setp_c: Optional[float],
     ) -> bool:
-        """Determine current occupancy strictly from current-step telemetry or clock."""
         if occupied is not None:
             return bool(occupied)
         if active_lower_setp_c is not None:
-            # In bestest_hydronic_heat_pump, LowerSetp[1] is 21°C occupied vs 15°C unoccupied
+            # In bestest_hydronic_heat_pump, LowerSetp[1] is 21 C when occupied vs 15 C when unoccupied.
             return float(active_lower_setp_c) >= self.min_safe_setpoint_c
-        # Clock-only residential fallback: unoccupied weekday daytime [07:15, 20:00)
+        # Clock-only residential fallback assumes unoccupied weekday daytime [07:15, 20:00).
         return not (self.unoccupied_start_hour <= hour < self.unoccupied_end_hour)
 
+    # Computes reactive supervisory setpoint (C) along with transparent period and tariff decision metadata.
     def compute_with_details(
         self,
         sim_time_s: Optional[float] = None,
@@ -89,7 +73,6 @@ class CustomRBC:
         active_lower_setp_c: Optional[float] = None,
         occupied: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Compute reactive supervisory setpoint (°C) with transparent decision metadata."""
         hour = self.resolve_hour(sim_time_s=sim_time_s, hour_of_day=hour_of_day)
         is_occupied = self._resolve_occupancy(
             hour=hour,
@@ -100,8 +83,7 @@ class CustomRBC:
         price_setback_applied = self.enable_price_setback and high_tariff
 
         if is_occupied:
-            # Track active LowerSetp (21.0°C) + small comfort margin under normal tariffs;
-            # shed the margin right down to active LowerSetp under high tariffs.
+            # Hold active LowerSetp + 0.5 C normally; shed margin down to LowerSetp (21.0 C) under high tariff.
             comfort_floor_c = (
                 max(self.min_safe_setpoint_c, float(active_lower_setp_c))
                 if active_lower_setp_c is not None
@@ -111,8 +93,7 @@ class CustomRBC:
             setpoint_c = comfort_floor_c if price_setback_applied else base_setpoint_c
             mode = "occupied"
         else:
-            # Moderate slab-preserving setback while away, floored at min_safe_setpoint_c
-            # (18.0°C) and active_lower_setp_c so guardrails never see artificial clamps.
+            # Apply moderate unoccupied setback (19.5 C, or 18.5 C under high tariff) floored at 18.0 C.
             floor_c = self.min_safe_setpoint_c
             if active_lower_setp_c is not None:
                 floor_c = max(floor_c, float(active_lower_setp_c))
@@ -133,6 +114,7 @@ class CustomRBC:
             "price_setback_applied": price_setback_applied,
         }
 
+    # Returns only the numeric supervisory setpoint (C) prior to SafetyGuardrails filtering.
     def compute(
         self,
         sim_time_s: Optional[float] = None,
@@ -141,7 +123,6 @@ class CustomRBC:
         active_lower_setp_c: Optional[float] = None,
         occupied: Optional[bool] = None,
     ) -> float:
-        """Return raw supervisory setpoint (°C) before SafetyGuardrails."""
         return float(
             self.compute_with_details(
                 sim_time_s=sim_time_s,
@@ -163,28 +144,28 @@ if __name__ == "__main__":
         high_price_threshold=0.2720,
     )
 
-    # 1. Occupied normal vs high-tariff shedding (never drops below active LowerSetp = 21.0°C)
+    # Verify occupied normal vs high-tariff shedding never violates active 21.0 C comfort bound.
     assert rbc.compute(hour_of_day=2.0, current_price=0.25, active_lower_setp_c=21.0, occupied=True) == 21.5
     assert rbc.compute(hour_of_day=2.0, current_price=0.2720, active_lower_setp_c=21.0, occupied=True) == 21.0
-    # Weekend daytime occupied (handled automatically via current telemetry, not clock)
+    # Verify weekend daytime occupancy is honored automatically via live telemetry flags.
     assert rbc.compute(hour_of_day=12.0, current_price=0.25, active_lower_setp_c=21.0, occupied=True) == 21.5
     assert rbc.compute(hour_of_day=12.0, current_price=0.29, active_lower_setp_c=21.0, occupied=True) == 21.0
 
-    # 2. Unoccupied daytime normal vs high-tariff setback (stays >= 18.0°C hard floor)
+    # Verify unoccupied daytime normal (19.5 C) vs high-tariff setback (18.5 C) stays above 18.0 C floor.
     assert rbc.compute(hour_of_day=10.0, current_price=0.25, active_lower_setp_c=15.0, occupied=False) == 19.5
     assert rbc.compute(hour_of_day=10.0, current_price=0.2744, active_lower_setp_c=15.0, occupied=False) == 18.5
 
-    # 3. Clock-only fallback (matches residential schedule: occupied 00:00-07:00 & 20:00-24:00)
+    # Verify clock-only fallback matches residential occupied/unoccupied boundaries at 07:15 and 20:00.
     assert rbc.compute(hour_of_day=7.00, current_price=0.25) == 21.5
     assert rbc.compute(hour_of_day=7.25, current_price=0.25) == 19.5
     assert rbc.compute(hour_of_day=19.75, current_price=0.25) == 19.5
     assert rbc.compute(hour_of_day=20.00, current_price=0.25) == 21.5
 
-    # 4. Multi-day sim_time_s rollover (peak_heat_day t=1382400 s -> 00:00 occupied, +10h -> 10:00 unoccupied)
+    # Verify multi-day sim_time_s modulo rollover maps peak_heat_day start cleanly to 00:00 and +10h.
     assert rbc.compute(sim_time_s=1382400.0, current_price=0.25) == 21.5
     assert rbc.compute(sim_time_s=1382400.0 + 10 * 3600.0, current_price=0.25) == 19.5
 
-    # 5. Disabled price setback mode
+    # Verify disabling price setback keeps full comfort margin even during high tariffs.
     rbc_no_price = CustomRBC(enable_price_setback=False, high_price_threshold=0.2720)
     assert rbc_no_price.compute(hour_of_day=12.0, current_price=0.40, active_lower_setp_c=21.0, occupied=True) == 21.5
 

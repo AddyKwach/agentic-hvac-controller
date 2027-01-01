@@ -1,44 +1,24 @@
-"""Strictly Low-Autonomy Gemini Supervisory HVAC Controller.
+# Strictly low-autonomy Gemini supervisory HVAC setpoint advisor with bounded backoff, 1-retry schema recovery, and RBC fallback.
 
-Operates strictly as a high-level setpoint advisor above the shared
-SafetyGuardrails -> PIController stack:
-  - Uses the OpenAI-compatible Gemini endpoint
-    (`https://generativelanguage.googleapis.com/v1beta/openai/`) with
-    `MODEL_NAME = "gemini-3.5-flash-lite"`.
-  - Loads `GEMINI_API_KEY` at runtime via `python-dotenv` (never prints or logs it).
-  - Accepts a plain-English operator instruction.
-  - Emits strict JSON only:
-      {"reasoning": "<concise physical/tariff justification>", "setpoint_c": <float>}
-  - Allows at most 1 reflection retry on JSON/schema error, enforces an explicit
-    request timeout, and falls back deterministically to `CustomRBC` on timeout,
-    API error, or repeated schema failure.
-  - On fallback, returns `proposed_setpoint_c = None` so `HVACToolbox.apply_setpoint(None)`
-    triggers SafetyGuardrails Layer 4 (`invalid_schema_rbc_fallback`), while logging
-    the exact `failure_reason` (`"api_timeout"`, `"invalid_json_schema"`, `"api_error"`, or `None`).
+from __future__ import annotations  # Enables deferred evaluation of type annotations across agent utilities.
 
-Run offline self-test from project root (zero real API calls):
-  .\\venv\\Scripts\\python.exe -m controllers.llm_agent
-"""
+import json  # Serializes telemetry payloads and parses strict JSON setpoint responses from Gemini.
+import math  # Verifies proposed setpoint_c values are finite real numbers.
+import os  # Reads GEMINI_API_KEY from environment variables without printing or logging it.
+import re  # Strips optional Markdown JSON code fences before strict JSON parsing.
+import time  # Measures end-to-end supervisory API latency and sleeps between transient retry backoffs.
+from typing import Any, Dict, List, Optional, Tuple  # Provides static type hints for telemetry and agent decisions.
 
-from __future__ import annotations
-
-import json
-import math
-import os
-import re
-import time
-from typing import Any, Dict, List, Optional, Tuple
-
-from dotenv import load_dotenv
-from openai import (
-    APIConnectionError,
-    APITimeoutError,
-    InternalServerError,
-    OpenAI,
-    RateLimitError,
+from dotenv import load_dotenv  # Loads GEMINI_API_KEY from the local .env file at runtime.
+from openai import (  # Imports OpenAI-compatible client and transient error types for the Gemini endpoint.
+    APIConnectionError,  # Identifies transient network connection drops eligible for bounded backoff.
+    APITimeoutError,  # Identifies SDK request timeouts for retry and api_timeout fallback tagging.
+    InternalServerError,  # Identifies transient 5xx server failures eligible for bounded backoff.
+    OpenAI,  # Instantiates the OpenAI-compatible client pointed at the Gemini base URL.
+    RateLimitError,  # Identifies HTTP 429 rate-limit responses eligible for bounded backoff.
 )
 
-from controllers.rbc import CustomRBC
+from controllers.rbc import CustomRBC  # Computes deterministic fallback setpoints on timeout, API, or schema failure.
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -55,8 +35,8 @@ DEFAULT_OPERATOR_INSTRUCTION = (
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
 
+# Parses and strictly validates Gemini JSON output for non-empty reasoning and finite float setpoint_c.
 def parse_and_validate_decision(raw_text: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Parse and strictly validate LLM JSON output: {'reasoning': str, 'setpoint_c': finite float}."""
     if not isinstance(raw_text, str) or not raw_text.strip():
         return None, "Empty response text."
 
@@ -81,7 +61,7 @@ def parse_and_validate_decision(raw_text: Any) -> Tuple[Optional[Dict[str, Any]]
         return None, "'reasoning' must be a non-empty string."
 
     sp_raw = parsed.get("setpoint_c")
-    # Explicitly reject booleans (isinstance(True, int) is True in Python)
+    # Explicitly reject booleans because isinstance(True, int) is True in Python.
     if sp_raw is None or isinstance(sp_raw, bool) or not isinstance(sp_raw, (int, float)):
         return None, f"'setpoint_c' must be a JSON number, got {type(sp_raw).__name__}."
 
@@ -92,8 +72,8 @@ def parse_and_validate_decision(raw_text: Any) -> Tuple[Optional[Dict[str, Any]]
     return {"reasoning": reasoning.strip(), "setpoint_c": round(sp_val, 2)}, None
 
 
+# Safely extracts (prompt_tokens, completion_tokens, total_tokens) from an OpenAI-compatible response.
 def _extract_usage(response: Any) -> Tuple[int, int, int]:
-    """Safely extract (prompt_tokens, completion_tokens, total_tokens) from SDK response."""
     usage = getattr(response, "usage", None)
     if usage is None:
         return 0, 0, 0
@@ -103,8 +83,8 @@ def _extract_usage(response: Any) -> Tuple[int, int, int]:
     return prompt_tok, completion_tok, total_tok
 
 
+# Classifies standard library, httpx, and OpenAI timeout exceptions consistently for Layer 4 tagging.
 def _is_timeout_exception(exc: Exception) -> bool:
-    """Classify standard, httpx, and OpenAI timeout exceptions consistently."""
     if isinstance(exc, (TimeoutError, APITimeoutError)):
         return True
     name = type(exc).__name__.lower()
@@ -112,8 +92,8 @@ def _is_timeout_exception(exc: Exception) -> bool:
     return "timeout" in name or "timed out" in msg
 
 
+# Identifies transient network, timeout, HTTP 429, or 5xx API failures eligible for bounded backoff retries.
 def _is_transient_api_error(exc: Exception) -> bool:
-    """Return True for transient network, timeout, rate-limit, or 5xx errors."""
     if isinstance(exc, (TimeoutError, APITimeoutError, APIConnectionError, RateLimitError, InternalServerError)):
         return True
     status_code = getattr(exc, "status_code", None)
@@ -125,9 +105,9 @@ def _is_transient_api_error(exc: Exception) -> bool:
     return any(str(code) in msg for code in TRANSIENT_HTTP_CODES)
 
 
+# Strictly JSON-output Gemini supervisory setpoint advisor with bounded retries and deterministic CustomRBC fallback.
 class LowAutonomyLLMAgent:
-    """Strict JSON-output Gemini supervisory setpoint advisor with 1-retry & RBC fallback."""
-
+    # Configures Gemini endpoint, operator instruction, timeout/retry limits, thresholds, and fallback RBC client.
     def __init__(
         self,
         *,
@@ -169,17 +149,17 @@ class LowAutonomyLLMAgent:
         )
 
         if client is not None:
-            # Injected mock or pre-configured client (zero .env/network side effects in unit tests)
+            # Uses injected mock or pre-configured client so offline unit tests make zero network calls.
             self._client = client
         else:
-            # Load GEMINI_API_KEY at runtime without ever logging or printing the secret
+            # Loads GEMINI_API_KEY at runtime without ever printing or logging the secret.
             load_dotenv()
             api_key = os.environ.get("GEMINI_API_KEY")
             if not api_key:
                 raise RuntimeError(
                     "GEMINI_API_KEY is not set in the environment or .env file."
                 )
-            # Disable silent SDK retries so explicit timeout + 1 reflection retry stay deterministic
+            # Disables silent SDK retries so explicit timeout and bounded backoff remain deterministic.
             self._client = OpenAI(
                 api_key=api_key,
                 base_url=self.base_url,
@@ -187,18 +167,18 @@ class LowAutonomyLLMAgent:
                 max_retries=0,
             )
 
+    # Updates the active plain-English operator instruction mid-episode during interactive HITL runs.
     def set_operator_instruction(self, instruction: str) -> None:
-        """Update active plain-English operator instruction mid-run (HITL mode)."""
         if instruction and instruction.strip():
             self.operator_instruction = instruction.strip()
 
+    # Builds grounded system and user chat messages embedding safety rules, telemetry, forecast, and operator intent.
     def _build_messages(
         self,
         state: Dict[str, Any],
         forecast: Dict[str, Any],
         instruction: str,
     ) -> List[Dict[str, str]]:
-        """Construct compact, grounded system + user messages for supervisory control."""
         system_prompt = (
             "You are a strictly low-autonomy supervisory HVAC setpoint advisor for a single-zone "
             "residential hydronic heat pump building (bestest_hydronic_heat_pump, slow floor-slab "
@@ -232,8 +212,8 @@ class LowAutonomyLLMAgent:
             {"role": "user", "content": user_prompt},
         ]
 
+    # Computes the deterministic CustomRBC fallback setpoint matching current telemetry.
     def _compute_rbc_fallback(self, state: Dict[str, Any]) -> float:
-        """Compute deterministic CustomRBC fallback setpoint matching current telemetry."""
         return self.fallback_rbc.compute(
             sim_time_s=state.get("sim_time_s"),
             hour_of_day=state.get("hour_of_day"),
@@ -242,8 +222,8 @@ class LowAutonomyLLMAgent:
             occupied=state.get("occupied"),
         )
 
+    # Invokes chat completions with strict JSON response format and explicit request timeout.
     def _call_model(self, messages: List[Dict[str, str]]) -> Any:
-        """Invoke chat completions with strict JSON response format and explicit timeout."""
         return self._client.chat.completions.create(
             model=self.model_name,
             messages=messages,
@@ -252,8 +232,8 @@ class LowAutonomyLLMAgent:
             timeout=self.timeout_s,
         )
 
+    # Calls chat completions with bounded exponential backoff retries on transient API errors.
     def _call_model_with_backoff(self, messages: List[Dict[str, str]]) -> Tuple[Optional[Any], int, Optional[Exception]]:
-        """Call chat completions with bounded exponential backoff on transient API errors."""
         retries_used = 0
         max_calls = 1 + len(self.api_retry_delays)
         last_exc: Optional[Exception] = None
@@ -264,7 +244,7 @@ class LowAutonomyLLMAgent:
                 return resp, retries_used, None
             except Exception as exc:
                 last_exc = exc
-                # Retry only transient errors up to the configured backoff schedule
+                # Retry only transient network/timeout/5xx errors up to the configured backoff schedule.
                 if _is_transient_api_error(exc) and call_idx < len(self.api_retry_delays):
                     delay = self.api_retry_delays[call_idx]
                     retries_used += 1
@@ -275,13 +255,13 @@ class LowAutonomyLLMAgent:
 
         return None, retries_used, last_exc
 
+    # Requests a supervisory setpoint from Gemini with API backoff, at most 1 schema retry, and RBC fallback.
     def propose_setpoint(
         self,
         state: Dict[str, Any],
         forecast: Dict[str, Any],
         operator_instruction: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Request a supervisory setpoint from Gemini with backoff, <=1 retry, and RBC fallback."""
         instruction = (
             operator_instruction.strip()
             if operator_instruction and operator_instruction.strip()
@@ -350,7 +330,7 @@ class LowAutonomyLLMAgent:
                     "raw_responses": raw_responses,
                 }
 
-            # Allow at most one concise reflection retry on JSON schema errors
+            # Allow at most one concise reflection retry when JSON syntax or schema validation fails.
             last_error = err
             if attempt < self.max_reflection_retries:
                 reflection_retries += 1
@@ -368,7 +348,7 @@ class LowAutonomyLLMAgent:
             else:
                 failure_reason = "invalid_json_schema"
 
-        # Return proposed_setpoint_c=None so SafetyGuardrails Layer 4 logs the fallback tag
+        # Return proposed_setpoint_c=None so SafetyGuardrails Layer 4 logs the exact fallback tag.
         latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         rbc_sp = self._compute_rbc_fallback(state)
         if failure_reason is None:
@@ -396,32 +376,42 @@ class LowAutonomyLLMAgent:
 
 
 if __name__ == "__main__":
-    # Offline unit self-test using a mock OpenAI-compatible client (zero real API spend)
+    # Mock token usage payload for offline unit tests.
     class _MockUsage:
+        # Stores synthetic prompt, completion, and total token counts.
         def __init__(self, p: int, c: int) -> None:
             self.prompt_tokens = p
             self.completion_tokens = c
             self.total_tokens = p + c
 
+    # Mock assistant message container returning scripted JSON content.
     class _MockMessage:
+        # Stores synthetic message content text.
         def __init__(self, content: str) -> None:
             self.content = content
 
+    # Mock completion choice wrapping a synthetic assistant message.
     class _MockChoice:
+        # Wraps synthetic content into a choice.message attribute.
         def __init__(self, content: str) -> None:
             self.message = _MockMessage(content)
 
+    # Mock chat completion response with model name, choice, and usage metadata.
     class _MockResponse:
+        # Populates response fields expected by LowAutonomyLLMAgent.
         def __init__(self, content: str, p: int = 120, c: int = 35) -> None:
             self.model = MODEL_NAME
             self.choices = [_MockChoice(content)]
             self.usage = _MockUsage(p, c)
 
+    # Mock completions endpoint replaying scripted responses or raising scripted exceptions.
     class _MockCompletions:
+        # Initializes scripted response queue and call counter.
         def __init__(self, script: List[Any]) -> None:
             self._script = list(script)
             self.calls = 0
 
+        # Pops the next scripted item, raising it if it is an Exception.
         def create(self, **kwargs: Any) -> Any:
             self.calls += 1
             item = self._script.pop(0)
@@ -429,11 +419,15 @@ if __name__ == "__main__":
                 raise item
             return item
 
+    # Mock chat namespace exposing the scripted completions endpoint.
     class _MockChat:
+        # Attaches a scripted _MockCompletions instance.
         def __init__(self, script: List[Any]) -> None:
             self.completions = _MockCompletions(script)
 
+    # Mock OpenAI-compatible client enabling zero-spend offline verification.
     class _MockClient:
+        # Attaches a scripted _MockChat namespace.
         def __init__(self, script: List[Any]) -> None:
             self.chat = _MockChat(script)
 
@@ -457,7 +451,7 @@ if __name__ == "__main__":
         "hourly_points": [],
     }
 
-    # Test 1: Valid JSON on first try
+    # Test 1: Valid JSON accepted on the first try with zero retries or fallback.
     c1 = _MockClient([
         _MockResponse('{"reasoning": "Off-peak price 0.25 EUR/kWh; pre-heat slightly to 21.5 C before spike.", "setpoint_c": 21.5}', 100, 30)
     ])
@@ -468,7 +462,7 @@ if __name__ == "__main__":
     assert res1["failure_reason"] is None and res1["proposed_setpoint_c"] == 21.5
     assert res1["prompt_tokens"] == 100 and res1["completion_tokens"] == 30 and res1["total_tokens"] == 130
 
-    # Test 2: Schema error on attempt 1 -> recovery on 1 reflection retry
+    # Test 2: Schema error on attempt 1 recovers cleanly on the single reflection retry.
     c2 = _MockClient([
         _MockResponse('{"reasoning": "Missing setpoint"}', 100, 20),
         _MockResponse('{"reasoning": "Fixed schema; maintain 21.5 C while occupied.", "setpoint_c": 21.5}', 140, 30),
@@ -480,7 +474,7 @@ if __name__ == "__main__":
     assert res2["failure_reason"] is None and res2["proposed_setpoint_c"] == 21.5
     assert res2["total_tokens"] == 290 and c2.chat.completions.calls == 2
 
-    # Test 3: Repeated schema failure -> deterministic CustomRBC fallback (proposed_setpoint_c=None)
+    # Test 3: Repeated schema failure triggers deterministic CustomRBC fallback with proposed_setpoint_c=None.
     c3 = _MockClient([
         _MockResponse("not json at all", 100, 10),
         _MockResponse('{"reasoning": "Still broken", "setpoint_c": true}', 130, 15),
@@ -492,7 +486,7 @@ if __name__ == "__main__":
     assert res3["proposed_setpoint_c"] is None and res3["effective_setpoint_c"] == 21.5
     assert c3.chat.completions.calls == 2
 
-    # Test 4: Persistent timeouts -> backoff retries then deterministic CustomRBC fallback
+    # Test 4: Persistent timeouts exhaust bounded backoff retries then fall back to CustomRBC.
     sleep_log_4: List[float] = []
     c4 = _MockClient([
         TimeoutError("Simulated timeout 1"),
@@ -506,7 +500,7 @@ if __name__ == "__main__":
     assert res4["api_retries"] == 2 and res4["reflection_retries"] == 0
     assert sleep_log_4 == [1.5, 3.0] and c4.chat.completions.calls == 3
 
-    # Test 5: Transient HTTP 503 -> 200 recovery with zero fallback
+    # Test 5: Transient HTTP 503 recovers on backoff retry with zero fallback.
     class _MockHTTP503Error(Exception):
         status_code = 503
 
@@ -522,7 +516,7 @@ if __name__ == "__main__":
     assert res5["reflection_retries"] == 0 and sleep_log_5 == [1.5]
     assert c5.chat.completions.calls == 2
 
-    # Test 6: Persistent HTTP 503s -> bounded 2 retries then deterministic CustomRBC fallback
+    # Test 6: Persistent HTTP 503 responses exhaust bounded retries then fall back to CustomRBC.
     sleep_log_6: List[float] = []
     c6 = _MockClient([
         _MockHTTP503Error("HTTP 503 Service Unavailable"),

@@ -1,36 +1,26 @@
-"""First-order RC thermal model identification from 14-day BOPTEST logs.
+# Fits and validates the 1st-order RC thermal dynamics model from 14-day BOPTEST trajectories for RC MPC.
 
-Fits the discrete 1st-order RC thermal balance (dt = 900 s):
-  T_{k+1} = a * T_k + (1 - a) * T_out_k + c_P * P_hp_k + d
-jointly on Days 1-10 of logs/builtin_rbc_14d.csv and logs/custom_rbc_14d.csv,
-validates 1-step and 6-hour open-loop RMSE on held-out Days 11-14, and saves
-physical parameters plus tau_hours to models/rc_params.json.
+from __future__ import annotations  # Enables postponed evaluation of type annotations.
 
-Run from project root:
-  .\\venv\\Scripts\\python.exe -m models.rc_id
-"""
+import argparse  # Parses command-line CSV paths and JSON output location for standalone fitting.
+import csv  # Reads 15-minute BOPTEST simulation logs stored as CSV tables.
+import json  # Serializes identified discrete and physical RC parameters to models/rc_params.json.
+import math  # Computes exact logarithm and square-root formulas for tau_hours and RMSE.
+import os  # Creates output directories before saving the fitted JSON parameter file.
+from typing import Any, Dict, List, Sequence, Tuple  # Provides static type annotations for series and outputs.
 
-from __future__ import annotations
+import numpy as np  # Performs vectorized regression matrix assembly, percentiles, and polyfit.
+from scipy.optimize import lsq_linear  # Solves bounded linear least squares to guarantee physical RC signs.
 
-import argparse
-import csv
-import json
-import math
-import os
-from typing import Any, Dict, List, Sequence, Tuple
-
-import numpy as np
-from scipy.optimize import lsq_linear
-
-STEP_SECONDS = 900.0
-STEPS_PER_DAY = 96
-TRAIN_DAYS = 10
-ROLLOUT_STEPS = 24
-NOMINAL_HP_COP = 3.2
+STEP_SECONDS = 900.0  # Discrete BOPTEST control interval (15 minutes).
+STEPS_PER_DAY = 96  # Number of 15-minute steps in one 24-hour day.
+TRAIN_DAYS = 10  # First 10 days used for fitting; remaining 4 days held out for validation.
+ROLLOUT_STEPS = 24  # 6-hour open-loop rollout horizon matching the RC MPC prediction window.
+NOMINAL_HP_COP = 3.2  # Nominal heat pump coefficient of performance used to map electrical W to thermal W.
 
 
+# Loads zone temperature, outdoor temperature, heat pump power, auxiliary power, and optional u_hp from a CSV log.
 def load_series(csv_path: str) -> Dict[str, np.ndarray]:
-    """Load zone temp, outdoor temp, power, and optional u_hp arrays from CSV."""
     t_zon: List[float] = []
     t_out: List[float] = []
     p_hp: List[float] = []
@@ -42,11 +32,11 @@ def load_series(csv_path: str) -> Dict[str, np.ndarray]:
             t_zon.append(float(row["zone_temp_c"]))
             t_out.append(float(row["outdoor_temp_c"]))
             p_hp.append(float(row["heat_pump_power_w"]))
-            fan_w = float(row.get("fan_power_w") or 0.0)
-            pump_w = float(row.get("pump_power_w") or 0.0)
+            fan_w = float(row.get("fan_power_w") or 0.0)  # Defaults missing auxiliary fan power to 0 W.
+            pump_w = float(row.get("pump_power_w") or 0.0)  # Defaults missing hydronic pump power to 0 W.
             p_aux.append(fan_w + pump_w)
             if "u_hp" in row and row["u_hp"] != "":
-                u_hp.append(float(row["u_hp"]))
+                u_hp.append(float(row["u_hp"]))  # Only Custom RBC logs contain explicit PI drive u_hp.
 
     data: Dict[str, np.ndarray] = {
         "zone_temp_c": np.asarray(t_zon, dtype=float),
@@ -59,12 +49,12 @@ def load_series(csv_path: str) -> Dict[str, np.ndarray]:
     return data
 
 
+# Builds stacked regression matrices for dT = alpha*(T_out - T) + c_P*P_hp + d across one or more trajectories.
 def _build_regression_matrices(
     series_list: Sequence[Dict[str, np.ndarray]],
     start_idx: int,
     end_idx: int,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Assemble constrained regression matrices for dT = alpha*(T_out-T) + c_P*P_hp + d."""
     rows_x: List[np.ndarray] = []
     rows_y: List[np.ndarray] = []
 
@@ -73,8 +63,8 @@ def _build_regression_matrices(
         t_out = s["outdoor_temp_c"][start_idx:end_idx]
         p_hp = s["heat_pump_power_w"][start_idx:end_idx]
         if len(t) < 2:
-            continue
-        # Use step-k power with transition T[k] -> T[k+1]
+            continue  # Skip slices too short to form at least one state transition.
+        # Pair step-k inputs [T_out - T, P_hp, 1] with forward temperature change T[k+1] - T[k].
         x_block = np.column_stack([t_out[:-1] - t[:-1], p_hp[:-1], np.ones(len(t) - 1)])
         y_block = t[1:] - t[:-1]
         rows_x.append(x_block)
@@ -83,6 +73,7 @@ def _build_regression_matrices(
     return np.vstack(rows_x), np.concatenate(rows_y)
 
 
+# Evaluates 1-step-ahead indoor temperature prediction RMSE (C) on a validation slice.
 def compute_one_step_rmse(
     series: Dict[str, np.ndarray],
     a: float,
@@ -91,14 +82,14 @@ def compute_one_step_rmse(
     start_idx: int,
     end_idx: int,
 ) -> float:
-    """Compute 1-step-ahead temperature prediction RMSE in degrees C."""
     t = series["zone_temp_c"][start_idx:end_idx]
     t_out = series["outdoor_temp_c"][start_idx:end_idx]
     p_hp = series["heat_pump_power_w"][start_idx:end_idx]
-    pred = a * t[:-1] + (1.0 - a) * t_out[:-1] + c_p * p_hp[:-1] + d
+    pred = a * t[:-1] + (1.0 - a) * t_out[:-1] + c_p * p_hp[:-1] + d  # Discrete 1st-order RC prediction equation.
     return float(np.sqrt(np.mean((pred - t[1:]) ** 2)))
 
 
+# Evaluates open-loop multi-step rollout RMSE (C) across all sliding 6-hour windows without state re-anchoring.
 def compute_rollout_rmse(
     series: Dict[str, np.ndarray],
     a: float,
@@ -108,18 +99,17 @@ def compute_rollout_rmse(
     end_idx: int,
     horizon_steps: int = ROLLOUT_STEPS,
 ) -> float:
-    """Compute multi-step open-loop rollout RMSE across all sliding windows."""
     t = series["zone_temp_c"][start_idx:end_idx]
     t_out = series["outdoor_temp_c"][start_idx:end_idx]
     p_hp = series["heat_pump_power_w"][start_idx:end_idx]
     n = len(t)
     if n <= horizon_steps:
-        return float("nan")
+        return float("nan")  # Return NaN if slice is shorter than the rollout horizon.
 
     sq_errors: List[float] = []
-    b = 1.0 - a
+    b = 1.0 - a  # Enforces zero-gain conservation a + b = 1 at steady-state ambient equilibrium.
     for origin in range(0, n - horizon_steps):
-        t_hat = float(t[origin])
+        t_hat = float(t[origin])  # Initialize open-loop rollout from measured zone temperature.
         for k in range(horizon_steps):
             t_hat = a * t_hat + b * float(t_out[origin + k]) + c_p * float(p_hp[origin + k]) + d
             err = t_hat - float(t[origin + k + 1])
@@ -128,6 +118,7 @@ def compute_rollout_rmse(
     return float(math.sqrt(sum(sq_errors) / len(sq_errors)))
 
 
+# Fits constrained RC parameters on Days 1-10, validates on Days 11-14, and writes models/rc_params.json.
 def fit_rc_model(
     builtin_csv: str = "logs/builtin_rbc_14d.csv",
     custom_csv: str = "logs/custom_rbc_14d.csv",
@@ -136,34 +127,33 @@ def fit_rc_model(
     nominal_cop: float = NOMINAL_HP_COP,
     output_path: str = "models/rc_params.json",
 ) -> Dict[str, Any]:
-    """Fit constrained 1st-order RC parameters on Days 1-10 and validate on Days 11-14."""
     builtin = load_series(builtin_csv)
     custom = load_series(custom_csv)
-    n_train = int(train_days * STEPS_PER_DAY)
+    n_train = int(train_days * STEPS_PER_DAY)  # 960 steps (Days 1-10) for training; steps 960..1344 for validation.
 
-    # Fit jointly on Days 1-10 with physical bounds: 0 < alpha < 0.5 (0.5 < a < 1) and c_P > 0
+    # Fit jointly on Days 1-10 with physical bounds: 0 < alpha < 0.5 (0.5 < a < 1) and positive heating gain c_P > 0.
     x_train, y_train = _build_regression_matrices([builtin, custom], 0, n_train)
     bounds = (np.array([1e-4, 1e-8, -0.5]), np.array([0.5, 1e-2, 0.5]))
     sol = lsq_linear(x_train, y_train, bounds=bounds)
     alpha, c_p, d = float(sol.x[0]), float(sol.x[1]), float(sol.x[2])
-    a = 1.0 - alpha
-    b = alpha
+    a = 1.0 - alpha  # Thermal retention factor per 15-minute step (~0.9974 for heavy radiant floor slab).
+    b = alpha  # Ambient envelope coupling weight (1 - a).
 
-    # Compute exact discrete-to-continuous thermal time constant tau_hours
+    # Convert discrete decay factor a = exp(-dt/tau) to continuous thermal time constant tau_hours.
     tau_hours = -(dt_seconds / 3600.0) / math.log(a)
     tau_seconds = tau_hours * 3600.0
 
-    # Derive effective physical C (J/K) and R (K/W) using nominal heat pump COP
+    # Derive effective thermal capacitance C (J/K) and envelope resistance R (K/W) using nominal COP.
     c_j_per_k = (nominal_cop * dt_seconds) / c_p
     r_k_per_w = tau_seconds / c_j_per_k
 
-    # Fit heat pump electrical power gain P_hp_max (W) and aux power from custom_rbc_14d
+    # Fit heat pump electrical capacity P_hp_max (W) and linear drive-to-power curve from custom_rbc_14d.
     u_train = custom["u_hp"][:n_train]
     p_train = custom["heat_pump_power_w"][:n_train]
-    active_mask = u_train > 0.05
-    p_hp_max_w = float(np.percentile(p_train, 99.5))
+    active_mask = u_train > 0.05  # Exclude standby/off points when fitting active compressor slope.
+    p_hp_max_w = float(np.percentile(p_train, 99.5))  # 99.5th percentile avoids single-step startup spikes.
     if np.any(active_mask):
-        # Fit affine curve P_hp = p_idle + p_slope * u_hp when compressor is active
+        # Fit affine curve P_hp = p_idle + p_slope * u_hp when compressor is modulating.
         slope, intercept = np.polyfit(u_train[active_mask], p_train[active_mask], 1)
         p_hp_slope_w = float(max(500.0, slope))
         p_hp_idle_w = float(max(0.0, intercept))
@@ -171,12 +161,12 @@ def fit_rc_model(
         p_hp_slope_w = p_hp_max_w
         p_hp_idle_w = 0.0
 
-    # Derive normalized-command thermal gain c_u for T_{k+1} = a*T + b*T_out + c_u*u + d
+    # Derive normalized-command thermal gain c_u and median auxiliary fan+pump load (W).
     c_u = c_p * p_hp_max_w
     aux_active = custom["aux_power_w"][custom["aux_power_w"] > 1.0]
     aux_power_w = float(np.median(aux_active)) if len(aux_active) > 0 else 530.7
 
-    # Evaluate held-out Days 11-14 validation RMSE (1-step and 6-hour open-loop)
+    # Evaluate held-out Days 11-14 validation RMSE for both 1-step and 6-hour open-loop rollouts.
     n_b = len(builtin["zone_temp_c"])
     n_c = len(custom["zone_temp_c"])
     rmse_1step_builtin = compute_one_step_rmse(builtin, a, c_p, d, n_train, n_b)
@@ -244,7 +234,7 @@ if __name__ == "__main__":
     pp = result["physical_params"]
     val = result["validation_days_11_14"]
 
-    # Assert physical validity and reasonable multi-step accuracy
+    # Assert physical stability (0 < a < 1, positive gain/R/C) and tight 1-step validation accuracy.
     assert 0.0 < dm["a"] < 1.0, f"Invalid a={dm['a']}"
     assert dm["c_p_c_per_w"] > 0.0, f"Invalid c_P={dm['c_p_c_per_w']}"
     assert pp["tau_hours"] > 0.0 and pp["R_k_per_w"] > 0.0 and pp["C_j_per_k"] > 0.0

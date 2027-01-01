@@ -1,47 +1,38 @@
-"""Benchmark runner for the Receding-Horizon RC MPC supervisory controller.
+# Benchmark runner executing the 6-hour receding-horizon RC MPC controller on BOPTEST through the shared Guardrails and PI stack.
 
-Runs controllers/mpc.py over a 6-hour forecast horizon on the local Docker
-BOPTEST bestest_hydronic_heat_pump scenario (peak_heat_day + highly_dynamic,
-dt = 900 s), routing every proposed setpoint through the shared 4-layer
-SafetyGuardrails -> PIController -> BOPTESTClient.advance() stack.
+from __future__ import annotations  # Enables deferred evaluation of type annotations across runner helpers.
 
-Run from project root:
-  .\\venv\\Scripts\\python.exe -m harness.run_mpc --days 1
-  .\\venv\\Scripts\\python.exe -m harness.run_mpc --days 14
-"""
+import argparse  # Parses CLI flags for scenario length, MPC horizon, RC parameter file, and outputs.
+import json  # Serializes official KPIs and QP solver timing diagnostics to mpc_kpis.json.
+import os  # Creates parent output directories before saving the KPI summary JSON.
+from collections import Counter  # Tallies guardrail override reasons across the MPC benchmark episode.
+from typing import Any, Dict, List, Optional  # Provides static type hints for trajectory rows and summary dicts.
 
-from __future__ import annotations
-
-import argparse
-import json
-import os
-from collections import Counter
-from typing import Any, Dict, List, Optional
-
-from controllers.guardrails import SafetyGuardrails
-from controllers.mpc import DEFAULT_PARAMS_PATH, RCMPCController
-from controllers.pi_controller import PIController
-from controllers.rbc import CustomRBC
-from harness.boptest_client import (
-    BOPTESTClient,
-    DEFAULT_FORECAST_CONTEXT_POINTS,
-    kelvin_to_celsius,
-    parse_state,
+from controllers.guardrails import SafetyGuardrails  # Applies shared 4-layer safety filtering to MPC setpoints.
+from controllers.mpc import DEFAULT_PARAMS_PATH, RCMPCController  # Solves the 6-hour receding-horizon RC QP.
+from controllers.pi_controller import PIController  # Converts guarded MPC setpoints into heat pump modulation u.
+from controllers.rbc import CustomRBC  # Provides deterministic fallback inside both MPC and SafetyGuardrails.
+from harness.boptest_client import (  # Imports BOPTEST client, forecast point list, and unit conversion utilities.
+    BOPTESTClient,  # Manages Docker BOPTEST worker lifecycle with guaranteed PUT /stop cleanup.
+    DEFAULT_FORECAST_CONTEXT_POINTS,  # Weather, occupancy, and comfort bound forecast channels.
+    kelvin_to_celsius,  # Converts Kelvin forecast arrays to Celsius for the RC QP model.
+    parse_state,  # Normalizes raw BOPTEST measurements into Celsius and Watt telemetry.
 )
-from harness.run_rbc import (
-    DEFAULT_SCENARIO_DAYS,
-    STEP_SECONDS,
-    STEPS_PER_DAY,
-    count_reversals,
-    percentile,
-    print_kpis,
-    print_power_stats,
-    print_price_stats,
-    resolve_steps,
-    write_csv,
+from harness.run_rbc import (  # Reuses shared timing constants, reversal counter, CSV writer, and KPI printers.
+    DEFAULT_SCENARIO_DAYS,  # Full 14-day BOPTEST peak_heat_day benchmark horizon.
+    STEP_SECONDS,  # Standard 900-second (15-minute) discrete control interval.
+    STEPS_PER_DAY,  # 96 control steps per 24-hour simulated day.
+    count_reversals,  # Counts actuator direction reversals in u_hp to measure compressor chatter.
+    percentile,  # Computes p95 solver latency across all QP solves.
+    print_kpis,  # Prints formatted official BOPTEST KPIs at run completion.
+    print_power_stats,  # Prints empirical electrical power percentiles for peak-ceiling comparison.
+    print_price_stats,  # Prints empirical dynamic electricity tariff distribution.
+    resolve_steps,  # Resolves --days / --steps CLI flags into total control steps.
+    write_csv,  # Persists 15-minute trajectory rows to CSV.
 )
 
 
+# Runs RC MPC -> SafetyGuardrails -> PIController on peak_heat_day + highly_dynamic and logs CSV plus KPI JSON.
 def run_mpc_scenario(
     *,
     base_url: str = "http://127.0.0.1:8000",
@@ -53,8 +44,7 @@ def run_mpc_scenario(
     output_path: str = "logs/mpc_14d.csv",
     kpi_output_path: str = "logs/mpc_kpis.json",
 ) -> Dict[str, Any]:
-    """Run RC MPC -> SafetyGuardrails -> PIController on peak_heat_day + highly_dynamic."""
-    horizon_steps = max(4, int(round((float(horizon_hours) * 3600.0) / STEP_SECONDS)))
+    horizon_steps = max(4, int(round((float(horizon_hours) * 3600.0) / STEP_SECONDS)))  # 6h = 24 prediction steps.
     horizon_s = horizon_steps * STEP_SECONDS
 
     rbc = CustomRBC(
@@ -106,7 +96,7 @@ def run_mpc_scenario(
         fc_points = list(DEFAULT_FORECAST_CONTEXT_POINTS) + [client.price_point_name]
 
         for step_idx in range(1, total_steps + 1):
-            # Query 6-hour forecast once per step for both current context and MPC horizon
+            # Query 6-hour forecast once per step to supply both current context and the MPC horizon.
             fc = client.get_forecast(point_names=fc_points, horizon=horizon_s, interval=STEP_SECONDS)
             pre_state = parse_state(obs, fc, price_point=client.price_point_name)
             curr_price = pre_state["price_eur_kwh"]
@@ -114,14 +104,14 @@ def run_mpc_scenario(
                 prices.append(curr_price)
             is_high_tariff = curr_price is not None and curr_price >= price_threshold
 
-            # Convert Kelvin forecast trajectories to Celsius for the RC QP
+            # Convert Kelvin forecast arrays to Celsius for the 1st-order RC QP optimization.
             tdry_c = [kelvin_to_celsius(v) for v in (fc.get("TDryBul") or [])]
             lo_c = [kelvin_to_celsius(v) for v in (fc.get("LowerSetp[1]") or [])]
             hi_c = [kelvin_to_celsius(v) for v in (fc.get("UpperSetp[1]") or [])]
             occ_fc = [float(v) for v in (fc.get("Occupancy[1]") or [])]
             price_fc = [float(v) for v in (fc.get(client.price_point_name) or [])]
 
-            # 1. Solve receding-horizon RC MPC using live PI integral for lag-free setpoint tracking
+            # Stage 1: Solve receding-horizon RC QP using live PI integral for lag-free setpoint inversion.
             mpc_res = mpc.compute(
                 current_temp_c=pre_state["zone_temp_c"],
                 outdoor_forecast_c=tdry_c,
@@ -137,7 +127,7 @@ def run_mpc_scenario(
             if mpc_res["used_fallback"]:
                 mpc_fallbacks += 1
 
-            # 2. Route proposed setpoint strictly through shared 4-layer SafetyGuardrails
+            # Stage 2: Route proposed MPC setpoint strictly through shared 4-layer SafetyGuardrails.
             gr = guardrails.validate(
                 raw_sp,
                 previous_setpoint=prev_safe_sp,
@@ -160,7 +150,7 @@ def run_mpc_scenario(
             for reason in gr["reasons"]:
                 reason_counts[reason] += 1
 
-            # 3. Execute shared inner-loop PI controller and advance BOPTEST
+            # Stage 3: Compute inner-loop PI modulation u and advance the BOPTEST FMU by 900 seconds.
             u = pi.compute(safe_sp, pre_state["zone_temp_c"])
             u_series.append(u)
 
@@ -268,6 +258,7 @@ def run_mpc_scenario(
     return summary
 
 
+# Parses CLI flags and launches either a short or full 14-day RC MPC benchmark run.
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Receding-Horizon RC MPC benchmark on BOPTEST.")
     parser.add_argument(

@@ -1,37 +1,15 @@
-"""Hardened 4-Layer Safety Guardrails for supervisory HVAC setpoint control.
+# Hardened 4-layer supervisory safety guardrails filtering HVAC setpoints prior to the shared inner PI loop.
 
-All custom supervisory controllers (Custom RBC, RC MPC, Guardrailed LLM Agent)
-must route proposed setpoints through this module before the inner PI loop:
+from __future__ import annotations  # Enables deferred evaluation of type annotations across guardrail helpers.
 
-  0. Input Sensor Sanity Check: Rejects NaN/Inf/non-physical zone temperatures
-     and falls back deterministically to Custom RBC.
-  4. Layer 4 (Schema & Finite Validation): Rejects malformed/non-finite raw
-     setpoints and falls back deterministically to Custom RBC.
-  1. Layer 1 (Thermal, Dynamic Occupancy Comfort & Ramp): Enforces hard
-     thermal limits [18.0, 26.0] °C, active occupancy comfort bounds
-     (LowerSetp[1]/UpperSetp[1] or reaTSetHea_y/reaTSetCoo_y), and ±2.0 °C/step
-     max ramp rate.
-  3. Layer 3 (Electrical Peak Demand): During high tariffs with total HVAC
-     electrical power (`total_elec_power_w = reaPHeaPum_y + reaPFan_y + reaPPumEmi_y`)
-     >= peak_power_limit_w (default 3300.0 W, ~90% of observed 3655 W peak),
-     caps upward setpoint ramps to +0.5 °C/step.
-  2. Layer 2 (Equipment Anti-Chatter): Enforces a 0.15 °C deadband hold and a
-     direction-reversal dwell timer to prevent compressor short-cycling.
-     Priority rule: Layer 1 hard thermal and active occupancy comfort bounds
-     always override Layer 2 holds and reset the dwell state on forced comfort
-     transitions.
-"""
+import math  # Checks finite floating-point telemetry and setpoint values via math.isfinite.
+from typing import Any, Dict, List, Optional  # Provides static type hints for inputs and structured guardrail results.
 
-from __future__ import annotations
-
-import math
-from typing import Any, Dict, List, Optional
-
-from controllers.rbc import CustomRBC
+from controllers.rbc import CustomRBC  # Supplies deterministic Layer 4 and sensor-sanity fallback setpoints.
 
 
+# Parses a finite real float while rejecting None, booleans, NaN, and Inf values.
 def _parse_finite_float(value: Any) -> Optional[float]:
-    """Parse a finite real float, explicitly rejecting None, bool, NaN, and Inf."""
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -43,8 +21,8 @@ def _parse_finite_float(value: Any) -> Optional[float]:
     return parsed
 
 
+# Maps an upstream controller failure cause to its exact Layer 4 guardrail fallback tag.
 def _resolve_layer4_reason(fallback_reason: Optional[str]) -> str:
-    """Map an explicit failure cause to its exact Layer 4 guardrail fallback tag."""
     if fallback_reason in ("api_timeout", "api_timeout_rbc_fallback"):
         return "api_timeout_rbc_fallback"
     if fallback_reason in ("api_error", "api_error_rbc_fallback"):
@@ -52,9 +30,9 @@ def _resolve_layer4_reason(fallback_reason: Optional[str]) -> str:
     return "invalid_schema_rbc_fallback"
 
 
+# Stateful multi-layer supervisory safety filter enforcing thermal, anti-chatter, peak-demand, and fallback rules.
 class SafetyGuardrails:
-    """Stateful multi-layer supervisory safety filter."""
-
+    # Configures thermal limits, ramp/deadband/dwell parameters, peak ceiling, sensor bounds, and RBC fallback.
     def __init__(
         self,
         min_temp_c: float = 18.0,
@@ -68,31 +46,32 @@ class SafetyGuardrails:
         sensor_max_c: float = 60.0,
         fallback_rbc: Optional[CustomRBC] = None,
     ) -> None:
-        self.min_temp_c = float(min_temp_c)
-        self.max_temp_c = float(max_temp_c)
-        self.max_delta_c = float(max_delta_c)
-        self.deadband_c = float(deadband_c)
-        self.min_reversal_dwell_steps = int(min_reversal_dwell_steps)
-        self.peak_power_limit_w = float(peak_power_limit_w)
-        self.peak_max_ramp_up_c = float(peak_max_ramp_up_c)
-        self.sensor_min_c = float(sensor_min_c)
-        self.sensor_max_c = float(sensor_max_c)
+        self.min_temp_c = float(min_temp_c)  # Hard minimum supervisory setpoint bound (18.0 C).
+        self.max_temp_c = float(max_temp_c)  # Hard maximum supervisory setpoint bound (26.0 C).
+        self.max_delta_c = float(max_delta_c)  # Maximum allowed setpoint ramp magnitude per 15-min step (+/-2.0 C).
+        self.deadband_c = float(deadband_c)  # Layer 2 deadband hold suppressing minor setpoint chatter (0.15 C).
+        self.min_reversal_dwell_steps = int(min_reversal_dwell_steps)  # Minimum steps before reversing setpoint direction.
+        self.peak_power_limit_w = float(peak_power_limit_w)  # Layer 3 total HVAC power threshold (~90% of 3655 W peak).
+        self.peak_max_ramp_up_c = float(peak_max_ramp_up_c)  # Capped upward ramp (+0.5 C/step) during high-tariff peaks.
+        self.sensor_min_c = float(sensor_min_c)  # Lower physical sanity limit for indoor temperature telemetry.
+        self.sensor_max_c = float(sensor_max_c)  # Upper physical sanity limit for indoor temperature telemetry.
         self.fallback_rbc = fallback_rbc if fallback_rbc is not None else CustomRBC()
 
-        # Internal anti-chatter dwell state (call reset() between episodes)
-        self._last_direction: int = 0  # -1 (down), 0 (none), +1 (up)
+        # Internal anti-chatter dwell state tracking last move direction (-1, 0, +1) and elapsed steps.
+        self._last_direction: int = 0
         self._steps_since_change: int = 0
 
+    # Resets anti-chatter dwell history between independent simulation episodes.
     def reset(self) -> None:
-        """Reset anti-chatter dwell state between simulation runs."""
         self._last_direction = 0
         self._steps_since_change = 0
 
+    # Clears reversal dwell state after a Layer 1 forced comfort transition.
     def _reset_dwell(self) -> None:
-        """Clear reversal history after a Layer 1 forced comfort transition."""
         self._last_direction = 0
         self._steps_since_change = 0
 
+    # Returns explicit finite fallback override if provided, otherwise computes deterministic CustomRBC setpoint.
     def _compute_fallback(
         self,
         fallback_setpoint: Any = None,
@@ -102,7 +81,6 @@ class SafetyGuardrails:
         active_lower_setp_c: Optional[float] = None,
         occupied: Optional[bool] = None,
     ) -> float:
-        """Return deterministic Custom RBC fallback setpoint."""
         parsed_fb = _parse_finite_float(fallback_setpoint)
         if parsed_fb is not None:
             return parsed_fb
@@ -114,6 +92,7 @@ class SafetyGuardrails:
             occupied=occupied,
         )
 
+    # Validates and filters a proposed supervisory setpoint through sensor sanity and Layers 4, 1, 3, and 2.
     def validate(
         self,
         raw_setpoint: Any,
@@ -132,13 +111,10 @@ class SafetyGuardrails:
         fallback_setpoint: Any = None,
         fallback_reason: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Validate and filter a proposed supervisory setpoint through all layers."""
         reasons: List[str] = []
         used_fallback = False
 
-        # --- Step 0: Input Sensor Sanity Check ---
-        # Reject corrupt/non-physical zone temperature readings before trusting
-        # closed-loop supervisory decisions (e.g., LLM or MPC reacting to NaN/999°C).
+        # Step 0 sensor sanity check: reject non-physical zone temperature readings before trusting closed-loop proposals.
         sensor_corrupt = False
         if current_temp_c is not None:
             parsed_temp = _parse_finite_float(current_temp_c)
@@ -151,7 +127,7 @@ class SafetyGuardrails:
                 used_fallback = True
                 reasons.append("sensor_sanity_fallback")
 
-        # Validate optional power sensor defensively (never crash on corrupt telemetry)
+        # Validate optional electrical power reading defensively so corrupt telemetry never crashes filtering.
         valid_power_w: Optional[float] = None
         if power_w is not None:
             parsed_power = _parse_finite_float(power_w)
@@ -160,7 +136,7 @@ class SafetyGuardrails:
             else:
                 valid_power_w = parsed_power
 
-        # Resolve occupancy early so Layer 4 fallback & Layer 1 share identical occupancy state
+        # Resolve occupancy early so Layer 4 fallback and Layer 1 comfort bounds share identical occupancy state.
         resolved_occupied: Optional[bool] = None
         if occupied is not None:
             resolved_occupied = bool(occupied)
@@ -168,7 +144,7 @@ class SafetyGuardrails:
             parsed_occ = _parse_finite_float(occupancy)
             resolved_occupied = parsed_occ is not None and parsed_occ > 0.0
 
-        # Layer 4: validate finite float or fall back deterministically to CustomRBC
+        # Layer 4 schema validation: enforce finite numeric setpoint or fall back deterministically to CustomRBC.
         parsed_raw = _parse_finite_float(raw_setpoint)
         if parsed_raw is None:
             used_fallback = True
@@ -182,7 +158,7 @@ class SafetyGuardrails:
                 occupied=resolved_occupied,
             )
         elif sensor_corrupt:
-            # Sensor failure overrides any controller proposal with deterministic RBC
+            # Corrupt indoor temperature telemetry overrides any controller proposal with deterministic CustomRBC.
             safe_temp = self._compute_fallback(
                 fallback_setpoint=fallback_setpoint,
                 sim_time_s=sim_time_s,
@@ -196,7 +172,7 @@ class SafetyGuardrails:
 
         prev_sp = _parse_finite_float(previous_setpoint)
 
-        # --- Layer 1A: Hard Thermal Limits [18.0, 26.0] °C ---
+        # Layer 1A hard thermal envelope [18.0, 26.0] C.
         if safe_temp < self.min_temp_c:
             safe_temp = self.min_temp_c
             reasons.append("below_min_bound")
@@ -204,8 +180,7 @@ class SafetyGuardrails:
             safe_temp = self.max_temp_c
             reasons.append("above_max_bound")
 
-        # --- Layer 1B: Active Occupancy Comfort Bounds ---
-        # Determine active occupancy from explicit bool or numeric occupant count.
+        # Layer 1B active occupancy comfort bounds determined from explicit occupied flag or numeric occupant count.
         is_occupied = False
         if occupied is not None:
             is_occupied = bool(occupied)
@@ -223,7 +198,7 @@ class SafetyGuardrails:
             if c_max is not None:
                 eff_max = min(self.max_temp_c, max(self.min_temp_c, c_max))
             if eff_min > eff_max:
-                # Guard against inverted external bounds by keeping hard envelope valid
+                # Guard against inverted external comfort bounds by keeping the hard envelope valid.
                 eff_max = eff_min
 
             if safe_temp < eff_min:
@@ -233,7 +208,7 @@ class SafetyGuardrails:
                 safe_temp = eff_max
                 reasons.append("above_occupancy_comfort_bound")
 
-        # --- Layer 1C: Step Ramp Limit (±2.0 °C/step) ---
+        # Layer 1C step ramp rate limit (+/-2.0 C/step).
         if prev_sp is not None:
             delta = safe_temp - prev_sp
             if delta > self.max_delta_c:
@@ -243,9 +218,7 @@ class SafetyGuardrails:
                 safe_temp = prev_sp - self.max_delta_c
                 reasons.append("exceeded_max_ramp_down")
 
-        # --- Layer 3: Electrical Peak Demand Upward Ramp Cap ---
-        # Executed before Layer 2 anti-chatter so a peak-capped delta is also
-        # evaluated cleanly against deadband/dwell constraints.
+        # Layer 3 electrical peak demand cap runs before Layer 2 so capped ramps still obey deadband and dwell checks.
         if (
             prev_sp is not None
             and is_high_tariff
@@ -256,10 +229,7 @@ class SafetyGuardrails:
                 safe_temp = prev_sp + self.peak_max_ramp_up_c
                 reasons.append("peak_demand_ramp_cap")
 
-        # --- Layer 2: Equipment Anti-Chatter (Deadband + Reversal Dwell Timer) ---
-        # Priority rule: If previous_setpoint violates Layer 1 hard thermal or
-        # active occupancy comfort bounds, Layer 1 overrides Layer 2 holds and
-        # resets the dwell state when forcing the comfort transition.
+        # Layer 2 anti-chatter deadband and reversal dwell timer, overridden with dwell reset if Layer 1 forces comfort recovery.
         if prev_sp is not None:
             prev_violates_layer1 = (
                 prev_sp < eff_min - 1e-9 or prev_sp > eff_max + 1e-9
@@ -304,7 +274,7 @@ class SafetyGuardrails:
 
 
 if __name__ == "__main__":
-    # Comprehensive unit test suite covering sensor sanity + Layers 1, 2, 3, 4 & priority rules
+    # Offline unit test suite covering sensor sanity, Layers 1-4, and Layer 1 over Layer 2 priority rules.
     rbc = CustomRBC(occupied_base_c=21.0, comfort_margin_c=0.5, unoccupied_setpoint_c=19.5, high_price_threshold=0.2720)
     g = SafetyGuardrails(
         min_temp_c=18.0,
@@ -317,11 +287,11 @@ if __name__ == "__main__":
         fallback_rbc=rbc,
     )
 
-    # 1. Normal valid move within all bounds
+    # 1. Verify normal valid move within all bounds passes unclamped.
     r1 = g.validate(21.5, previous_setpoint=21.0, current_temp_c=20.8)
     assert r1["safe_setpoint"] == 21.5 and not r1["was_clamped"] and not r1["used_fallback"]
 
-    # 2. Layer 4 schema / finite failures (None, bool, string, NaN, Inf) -> deterministic RBC fallback
+    # 2. Verify Layer 4 schema and non-finite inputs trigger deterministic CustomRBC fallback.
     for bad_val in [None, True, False, "hot", float("nan"), float("inf"), float("-inf")]:
         g.reset()
         r_bad = g.validate(bad_val, hour_of_day=22.0, current_price=0.20, current_temp_c=20.5)
@@ -329,7 +299,7 @@ if __name__ == "__main__":
         assert "invalid_schema_rbc_fallback" in r_bad["reasons"]
         assert r_bad["safe_setpoint"] == 21.5
 
-    # Verify explicit API error and timeout Layer 4 fallback tags
+    # Verify explicit API error and timeout Layer 4 fallback tags.
     g.reset()
     r_api_err = g.validate(None, hour_of_day=22.0, current_price=0.20, current_temp_c=20.5, fallback_reason="api_error")
     assert r_api_err["used_fallback"] is True and "api_error_rbc_fallback" in r_api_err["reasons"]
@@ -337,7 +307,7 @@ if __name__ == "__main__":
     r_api_to = g.validate(None, hour_of_day=22.0, current_price=0.20, current_temp_c=20.5, fallback_reason="api_timeout")
     assert r_api_to["used_fallback"] is True and "api_timeout_rbc_fallback" in r_api_to["reasons"]
 
-    # 3. Input sensor sanity check (NaN, Inf, bool, -50°C, 95°C) -> deterministic RBC fallback
+    # 3. Verify Step 0 sensor sanity check catches corrupt temperatures and falls back to CustomRBC.
     for bad_temp in [float("nan"), float("inf"), True, -50.0, 95.0]:
         g.reset()
         r_sens = g.validate(23.0, current_temp_c=bad_temp, hour_of_day=22.0, current_price=0.20)
@@ -345,7 +315,7 @@ if __name__ == "__main__":
         assert "sensor_sanity_fallback" in r_sens["reasons"]
         assert r_sens["safe_setpoint"] == 21.5
 
-    # 4. Layer 1 hard bounds + ±2.0 °C step ramp
+    # 4. Verify Layer 1 hard bounds and +/-2.0 C step ramp clamping.
     g.reset()
     r_hot = g.validate(35.0, previous_setpoint=21.0, current_temp_c=21.0)
     assert r_hot["safe_setpoint"] == 23.0
@@ -356,7 +326,7 @@ if __name__ == "__main__":
     assert r_cold["safe_setpoint"] == 20.0
     assert "below_min_bound" in r_cold["reasons"] and "exceeded_max_ramp_down" in r_cold["reasons"]
 
-    # 5. Layer 1 dynamic occupancy comfort bounds (occupied vs unoccupied)
+    # 5. Verify Layer 1 dynamic occupancy comfort bounds enforce LowerSetp only when occupied.
     g.reset()
     r_occ = g.validate(
         18.5,
@@ -379,24 +349,24 @@ if __name__ == "__main__":
     )
     assert r_unocc["safe_setpoint"] == 19.0 and not r_unocc["was_clamped"]
 
-    # 6. Layer 2 anti-chatter deadband (0.15 °C hold)
+    # 6. Verify Layer 2 anti-chatter deadband holds minor setpoint noise within 0.15 C.
     g.reset()
     r_db = g.validate(21.10, previous_setpoint=21.0, current_temp_c=21.0)
     assert r_db["safe_setpoint"] == 21.0 and "anti_chatter_deadband_hold" in r_db["reasons"]
 
-    # 7. Layer 2 direction-reversal dwell timer (min_reversal_dwell_steps=2)
+    # 7. Verify Layer 2 direction-reversal dwell timer enforces min_reversal_dwell_steps=2.
     g.reset()
-    s1 = g.validate(22.0, previous_setpoint=21.0, current_temp_c=21.0)  # Up (+1.0) accepted
+    s1 = g.validate(22.0, previous_setpoint=21.0, current_temp_c=21.0)  # Up (+1.0 C) accepted.
     assert s1["safe_setpoint"] == 22.0
-    s2 = g.validate(21.0, previous_setpoint=22.0, current_temp_c=21.5)  # 1 step later: reversal blocked
+    s2 = g.validate(21.0, previous_setpoint=22.0, current_temp_c=21.5)  # 1 step later: reversal blocked.
     assert s2["safe_setpoint"] == 22.0 and "anti_chatter_reversal_dwell" in s2["reasons"]
-    s3 = g.validate(21.0, previous_setpoint=22.0, current_temp_c=21.5)  # 2 steps later: reversal allowed
+    s3 = g.validate(21.0, previous_setpoint=22.0, current_temp_c=21.5)  # 2 steps later: reversal allowed.
     assert s3["safe_setpoint"] == 21.0 and "anti_chatter_reversal_dwell" not in s3["reasons"]
 
-    # 8. Priority rule: Layer 1 active occupancy comfort overrides Layer 2 dwell AND resets dwell state
+    # 8. Verify Layer 1 active occupancy comfort overrides Layer 2 dwell and resets dwell state.
     g.reset()
-    _ = g.validate(20.0, previous_setpoint=21.0, current_temp_c=20.5, occupancy=0.0)  # Down (-1.0) sets dir=-1
-    # Immediately next step (1 step later), occupancy turns ON requiring >= 21.0°C (upward reversal!)
+    _ = g.validate(20.0, previous_setpoint=21.0, current_temp_c=20.5, occupancy=0.0)  # Down (-1.0 C) sets dir=-1.
+    # Occupancy turning ON immediately requires >= 21.0 C despite the prior downward move.
     s_comfort = g.validate(
         21.0,
         previous_setpoint=20.0,
@@ -408,7 +378,7 @@ if __name__ == "__main__":
     assert s_comfort["safe_setpoint"] == 21.0
     assert "anti_chatter_reversal_dwell" not in s_comfort["reasons"]
     assert g._last_direction == 0 and g._steps_since_change == 0
-    # Because dwell state was reset on forced comfort transition, an immediate move in either direction is allowed
+    # Dwell reset after forced comfort transition allows an immediate subsequent move.
     s_after = g.validate(
         22.0,
         previous_setpoint=21.0,
@@ -419,7 +389,7 @@ if __name__ == "__main__":
     )
     assert s_after["safe_setpoint"] == 22.0 and not s_after["was_clamped"]
 
-    # 9. Layer 3 electrical peak demand ramp cap (total_elec_power_w >= 3300 W during high tariff)
+    # 9. Verify Layer 3 electrical peak demand cap activates only during high tariff above 3300 W.
     g.reset()
     r_peak = g.validate(
         22.5,

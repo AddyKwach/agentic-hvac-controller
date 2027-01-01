@@ -1,32 +1,23 @@
-"""Receding-horizon linear/quadratic RC MPC supervisory HVAC controller.
+# Receding-horizon 6-hour quadratic RC MPC supervisory controller benchmarking KELVIN on the shared PI and Guardrails stack.
 
-Solves a 6-hour (24-step) convex QP in cvxpy (OSQP, fallback CLARABEL, and
-deterministic CustomRBC fallback on solver failure) minimizing electricity cost,
-occupied comfort violations, high-tariff peak demand, and power slew. Outputs a
-supervisory zone setpoint routed through the shared SafetyGuardrails + PI loop.
+from __future__ import annotations  # Enables deferred evaluation of type annotations.
 
-Run offline self-test from project root:
-  .\\venv\\Scripts\\python.exe -m controllers.mpc
-"""
+import json  # Loads identified 1st-order RC thermal parameters from models/rc_params.json.
+import math  # Checks finiteness of forecast values before building optimization vectors.
+import os  # Checks whether the fitted RC parameter JSON file exists on disk.
+import time  # Measures per-step QP solve latency in milliseconds for benchmark diagnostics.
+from typing import Any, Dict, List, Optional, Sequence  # Provides type hints for forecasts and return dicts.
 
-from __future__ import annotations
+import cvxpy as cp  # Formulates and solves the convex quadratic program via OSQP and CLARABEL.
+import numpy as np  # Constructs numeric forecast arrays and stores solved optimal trajectories.
 
-import json
-import math
-import os
-import time
-from typing import Any, Dict, List, Optional, Sequence
+from controllers.rbc import CustomRBC  # Provides deterministic reactive fallback if both QP solvers fail.
 
-import cvxpy as cp
-import numpy as np
-
-from controllers.rbc import CustomRBC
-
-DEFAULT_PARAMS_PATH = "models/rc_params.json"
+DEFAULT_PARAMS_PATH = "models/rc_params.json"  # Default path to fitted 1st-order RC building parameters.
 
 
+# Loads fitted RC model parameters from JSON, falling back to hardcoded nominal values if missing.
 def load_rc_params(params_path: str = DEFAULT_PARAMS_PATH) -> Dict[str, Any]:
-    """Load identified RC parameters from JSON, falling back to nominal values."""
     if params_path and os.path.exists(params_path):
         with open(params_path, "r", encoding="utf-8") as fh:
             return json.load(fh)
@@ -47,8 +38,8 @@ def load_rc_params(params_path: str = DEFAULT_PARAMS_PATH) -> Dict[str, Any]:
     }
 
 
+# Pads or truncates a forecast sequence to exact length using its last finite element or default.
 def _pad_horizon(values: Sequence[float], length: int, default: float) -> np.ndarray:
-    """Pad or truncate a forecast sequence to an exact horizon length."""
     clean = [float(v) for v in values if v is not None and math.isfinite(float(v))]
     if not clean:
         return np.full(length, float(default), dtype=float)
@@ -58,9 +49,9 @@ def _pad_horizon(values: Sequence[float], length: int, default: float) -> np.nda
     return np.asarray(clean + pad, dtype=float)
 
 
+# Solves a 24-step (6-hour) convex QP minimizing energy cost, comfort violations, peak load, and slew.
 class RCMPCController:
-    """Receding-horizon quadratic RC MPC producing guarded supervisory setpoints."""
-
+    # Loads RC dynamics, horizon settings, safety envelopes, QP penalty weights, and CustomRBC fallback.
     def __init__(
         self,
         *,
@@ -88,54 +79,55 @@ class RCMPCController:
         dm = cfg["discrete_model"]
         pp = cfg["physical_params"]
 
-        self.a = float(dm["a"])
-        self.b = float(dm["b"])
-        self.c_p = float(dm["c_p_c_per_w"])
-        self.d = float(dm["d_c_per_step"])
+        self.a = float(dm["a"])  # Discrete thermal retention factor per 15-minute step.
+        self.b = float(dm["b"])  # Outdoor ambient temperature coupling coefficient (1 - a).
+        self.c_p = float(dm["c_p_c_per_w"])  # Zone temperature rise per Watt of heat pump electrical input.
+        self.d = float(dm["d_c_per_step"])  # Constant internal/solar heat-gain bias term (C/step).
 
-        self.p_hp_max_w = float(pp["p_hp_max_w"])
-        self.p_hp_slope_w = float(pp.get("p_hp_slope_w", self.p_hp_max_w))
-        self.p_hp_idle_w = float(pp.get("p_hp_idle_w", 0.0))
-        self.aux_power_w = float(pp.get("aux_power_w", 530.7))
+        self.p_hp_max_w = float(pp["p_hp_max_w"])  # Maximum heat pump electrical capacity (W).
+        self.p_hp_slope_w = float(pp.get("p_hp_slope_w", self.p_hp_max_w))  # Linear power-vs-drive slope (W/u).
+        self.p_hp_idle_w = float(pp.get("p_hp_idle_w", 0.0))  # Active compressor turn-on base power (W).
+        self.aux_power_w = float(pp.get("aux_power_w", 530.7))  # Constant fan + hydronic pump load (W).
 
-        self.horizon_steps = max(4, int(horizon_steps))
-        self.dt_seconds = float(dt_seconds)
-        self.dt_hours = self.dt_seconds / 3600.0
-        self.min_temp_c = float(min_temp_c)
-        self.max_temp_c = float(max_temp_c)
-        self.comfort_margin_c = float(comfort_margin_c)
-        self.unoccupied_floor_c = float(unoccupied_floor_c)
-        self.high_price_threshold = float(high_price_threshold)
-        self.peak_power_limit_w = float(peak_power_limit_w)
-        self.pi_kp = float(pi_kp)
-        self.pi_ki = float(pi_ki)
+        self.horizon_steps = max(4, int(horizon_steps))  # Prediction horizon N (24 steps = 6 hours).
+        self.dt_seconds = float(dt_seconds)  # Step duration in seconds (900 s).
+        self.dt_hours = self.dt_seconds / 3600.0  # Step duration in hours (0.25 h) for kWh cost scaling.
+        self.min_temp_c = float(min_temp_c)  # Hard minimum zone temperature constraint (18.0 C).
+        self.max_temp_c = float(max_temp_c)  # Hard maximum zone temperature constraint (26.0 C).
+        self.comfort_margin_c = float(comfort_margin_c)  # Buffer (+0.30 C) above LowerSetp to hedge model mismatch.
+        self.unoccupied_floor_c = float(unoccupied_floor_c)  # Soft unoccupied floor (19.0 C) preserving slab warmth.
+        self.high_price_threshold = float(high_price_threshold)  # Dynamic tariff threshold activating peak penalty.
+        self.peak_power_limit_w = float(peak_power_limit_w)  # Total HVAC electrical ceiling matching Layer 3 (3300 W).
+        self.pi_kp = float(pi_kp)  # Inner PI proportional gain used for setpoint inversion mapping.
+        self.pi_ki = float(pi_ki)  # Inner PI integral gain used for setpoint inversion mapping.
 
-        self.w_cost = float(w_cost)
-        self.w_comfort_lin = float(w_comfort_lin)
-        self.w_comfort_quad = float(w_comfort_quad)
-        self.w_peak_kw = float(w_peak_kw)
-        self.w_power_slew_kw = float(w_power_slew_kw)
-        self.w_temp_slew = float(w_temp_slew)
+        self.w_cost = float(w_cost)  # Weight on total horizon electricity cost.
+        self.w_comfort_lin = float(w_comfort_lin)  # Linear L1 penalty on soft comfort bound violations.
+        self.w_comfort_quad = float(w_comfort_quad)  # Quadratic L2 penalty discouraging deep comfort excursions.
+        self.w_peak_kw = float(w_peak_kw)  # Quadratic penalty on high-tariff power exceeding peak ceiling.
+        self.w_power_slew_kw = float(w_power_slew_kw)  # Smoothness penalty damping rapid compressor power swings.
+        self.w_temp_slew = float(w_temp_slew)  # Smoothness penalty damping rapid predicted temperature swings.
 
         self.fallback_rbc = fallback_rbc if fallback_rbc is not None else CustomRBC(
             high_price_threshold=self.high_price_threshold
         )
-        self._prev_opt_power_w: Optional[float] = None
+        self._prev_opt_power_w: Optional[float] = None  # Previous step optimal power (W) for inter-step slew continuity.
 
+    # Clears previous-step optimal power history between independent simulation episodes.
     def reset(self) -> None:
-        """Reset internal warm-start power history between runs."""
         self._prev_opt_power_w = None
 
+    # Converts optimal heat pump electrical power (W) into equivalent normalized PI drive u in [0, 1].
     def _power_to_drive(self, power_w: float) -> float:
-        """Map optimal heat pump electrical power (W) to normalized PI drive u in [0, 1]."""
         if power_w <= 250.0:
-            return 0.0
+            return 0.0  # Below standby threshold maps cleanly to compressor off.
         if power_w <= self.p_hp_idle_w:
-            # Smoothly scale low-load demand into the compressor turn-on region
+            # Smoothly ramp low-load demand into the compressor minimum turn-on region [0, 0.15].
             return max(0.0, min(0.15, 0.15 * (power_w / max(1.0, self.p_hp_idle_w))))
-        u_val = (power_w - self.p_hp_idle_w) / max(1.0, self.p_hp_slope_w)
+        u_val = (power_w - self.p_hp_idle_w) / max(1.0, self.p_hp_slope_w)  # Invert affine compressor power curve.
         return float(max(0.0, min(1.0, u_val)))
 
+    # Maps optimal MPC power and 1-hour temperature trajectory into a responsive supervisory setpoint for the inner PI loop.
     def _map_to_supervisory_setpoint(
         self,
         *,
@@ -147,28 +139,28 @@ class RCMPCController:
         upper_setp_now: float,
         pi_integral: Optional[float],
     ) -> float:
-        """Convert optimal MPC power and trajectory into a responsive PI target setpoint."""
         u_target = self._power_to_drive(opt_power_w)
-        lookahead_idx = min(4, len(opt_temps) - 1)
+        lookahead_idx = min(4, len(opt_temps) - 1)  # 4 steps ahead = 1-hour target temperature.
         t_lookahead = float(opt_temps[lookahead_idx])
 
         if pi_integral is not None:
-            # Invert inner PI law u = Kp*(T_set - T_zon) + Ki*I to eliminate radiant-slab lag
+            # Invert inner PI law u = Kp*(T_set - T_zon) + Ki*I so the slow radiant slab tracks MPC power immediately.
             u_int = self.pi_ki * float(pi_integral)
             sp_inv = current_temp_c + (u_target - u_int) / max(1e-6, self.pi_kp)
-            # Blend PI inversion with 1-hour optimal temperature for smooth tracking
+            # Blend 75% PI-inverted setpoint with 25% 1-hour optimal temperature to keep setpoints smooth.
             raw_sp = 0.75 * sp_inv + 0.25 * t_lookahead
         else:
-            # Fallback lead mapping when PI integral state is unavailable
+            # Fallback lead mapping when inner PI integral telemetry is not provided.
             raw_sp = t_lookahead + 1.2 * (u_target - 0.4)
 
-        # Keep setpoint inside hard envelope and active occupied comfort bounds
+        # Clamp supervisory setpoint inside hard envelope and active occupied comfort band.
         lo_bound = max(self.min_temp_c, lower_setp_now) if occupied_now else self.min_temp_c
         hi_bound = min(self.max_temp_c, upper_setp_now) if occupied_now else self.max_temp_c
         if lo_bound > hi_bound:
             hi_bound = lo_bound
         return round(float(max(lo_bound, min(hi_bound, raw_sp))), 2)
 
+    # Formulates and solves the 6-hour convex QP using OSQP first and CLARABEL as backup solver.
     def _solve_qp(
         self,
         current_temp_c: float,
@@ -178,26 +170,25 @@ class RCMPCController:
         upper_setp: np.ndarray,
         occupied: np.ndarray,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], str]:
-        """Solve the 6-hour convex QP with OSQP and CLARABEL fallback."""
         n = self.horizon_steps
-        t_var = cp.Variable(n + 1)
-        p_kw = cp.Variable(n, nonneg=True)
-        s_lo = cp.Variable(n, nonneg=True)
-        s_hi = cp.Variable(n, nonneg=True)
-        s_pk = cp.Variable(n, nonneg=True)
+        t_var = cp.Variable(n + 1)  # Predicted zone temperatures T[0..N] in degrees C.
+        p_kw = cp.Variable(n, nonneg=True)  # Heat pump electrical power schedule P[0..N-1] in kW.
+        s_lo = cp.Variable(n, nonneg=True)  # Non-negative slack for lower comfort bound violations (C).
+        s_hi = cp.Variable(n, nonneg=True)  # Non-negative slack for upper comfort bound violations (C).
+        s_pk = cp.Variable(n, nonneg=True)  # Non-negative slack for high-tariff peak demand exceedance (kW).
 
-        p_max_kw = self.p_hp_max_w / 1000.0
-        hp_peak_kw = max(0.5, (self.peak_power_limit_w - self.aux_power_w) / 1000.0)
-        c_p_kw = self.c_p * 1000.0
+        p_max_kw = self.p_hp_max_w / 1000.0  # Convert heat pump capacity from W to kW.
+        hp_peak_kw = max(0.5, (self.peak_power_limit_w - self.aux_power_w) / 1000.0)  # Subtract constant aux load from ceiling.
+        c_p_kw = self.c_p * 1000.0  # Scale thermal gain from C/W to C/kW to match p_kw.
 
         constraints: List[Any] = [
-            t_var[0] == current_temp_c,
-            t_var[1:] >= self.min_temp_c,
-            t_var[1:] <= self.max_temp_c,
-            p_kw <= p_max_kw,
+            t_var[0] == current_temp_c,  # Anchor state trajectory at live measured zone temperature.
+            t_var[1:] >= self.min_temp_c,  # Hard lower thermal envelope across horizon.
+            t_var[1:] <= self.max_temp_c,  # Hard upper thermal envelope across horizon.
+            p_kw <= p_max_kw,  # Physical compressor electrical power cap.
         ]
 
-        # Enforce 1st-order RC dynamics and active comfort constraints across the horizon
+        # Enforce 1st-order RC dynamics, occupancy comfort bounds, and high-tariff peak limits at every step.
         for k in range(n):
             constraints.append(
                 t_var[k + 1] == self.a * t_var[k] + self.b * t_out[k] + c_p_kw * p_kw[k] + self.d
@@ -208,14 +199,14 @@ class RCMPCController:
                 constraints.append(t_var[k + 1] + s_lo[k] >= eff_lo)
                 constraints.append(t_var[k + 1] - s_hi[k] <= eff_hi)
             else:
-                # Preserve moderate unoccupied slab temperature to ease return-to-comfort recovery
+                # Hold soft unoccupied floor (19.0 C) to avoid sluggish radiant-slab cold recovery.
                 constraints.append(t_var[k + 1] + s_lo[k] >= self.unoccupied_floor_c)
                 constraints.append(t_var[k + 1] - s_hi[k] <= self.max_temp_c)
 
             if prices[k] >= self.high_price_threshold:
-                constraints.append(p_kw[k] - s_pk[k] <= hp_peak_kw)
+                constraints.append(p_kw[k] - s_pk[k] <= hp_peak_kw)  # Penalize high-tariff peak exceedance.
 
-        # Build convex quadratic objective balancing energy cost, comfort, peak load, and slew
+        # Build convex quadratic objective balancing energy cost, comfort slacks, peak demand, and actuator smoothness.
         energy_cost = cp.sum(cp.multiply(prices, p_kw)) * self.dt_hours
         comfort_pen = (
             self.w_comfort_lin * cp.sum(s_lo + s_hi)
@@ -233,7 +224,7 @@ class RCMPCController:
             constraints,
         )
 
-        # Try OSQP first, then CLARABEL if OSQP does not reach an optimal solution
+        # Solve with OSQP first (fast warm-started ADMM), falling back to CLARABEL interior-point solver.
         last_status = "solver_error"
         for solver_name, solver_obj in [("OSQP", cp.OSQP), ("CLARABEL", cp.CLARABEL)]:
             try:
@@ -246,6 +237,7 @@ class RCMPCController:
 
         return None, None, last_status
 
+    # Executes one receding-horizon MPC step and returns the supervisory setpoint plus solver diagnostics.
     def compute(
         self,
         *,
@@ -258,10 +250,10 @@ class RCMPCController:
         pi_integral: Optional[float] = None,
         sim_time_s: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Solve receding-horizon RC MPC and return supervisory setpoint plus diagnostics."""
         t0 = time.perf_counter()
         n = self.horizon_steps
 
+        # Sanitize and align all forecast arrays to exact horizon length N.
         t_out = _pad_horizon(outdoor_forecast_c, n, default=0.0)
         prices = _pad_horizon(price_forecast_eur_kwh, n, default=0.25)
         lo_sp = _pad_horizon(lower_setp_forecast_c, n, default=21.0)
@@ -280,7 +272,7 @@ class RCMPCController:
         solve_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         if opt_temps is None or opt_powers is None:
-            # Fall back deterministically to CustomRBC on solver failure
+            # Fall back deterministically to CustomRBC if both QP solvers fail.
             fb_sp = self.fallback_rbc.compute(
                 sim_time_s=sim_time_s,
                 current_price=float(prices[0]),
@@ -297,7 +289,7 @@ class RCMPCController:
                 "used_fallback": True,
             }
 
-        opt_p0 = float(max(0.0, opt_powers[0]))
+        opt_p0 = float(max(0.0, opt_powers[0]))  # Receding-horizon: apply only first optimal power step.
         self._prev_opt_power_w = opt_p0
         target_sp = self._map_to_supervisory_setpoint(
             current_temp_c=float(current_temp_c),
@@ -324,7 +316,7 @@ if __name__ == "__main__":
     mpc = RCMPCController()
     n = mpc.horizon_steps
 
-    # 1. Steady occupied comfort when cold outdoors
+    # Verify steady occupied heating under cold outdoor weather produces setpoint >= 21.0 C and active power.
     r_occ = mpc.compute(
         current_temp_c=20.6,
         outdoor_forecast_c=[0.0] * n,
@@ -336,7 +328,7 @@ if __name__ == "__main__":
     )
     assert not r_occ["used_fallback"] and r_occ["setpoint_c"] >= 21.0 and r_occ["opt_power_w"] > 1000.0
 
-    # 2. Pre-heating ahead of an upcoming high-tariff spike (off-peak now -> high tariff in 2h)
+    # Verify anticipatory pre-heating allocates more off-peak power ahead of an upcoming tariff spike.
     mpc.reset()
     spike_prices = [0.23] * 8 + [0.34] * 16
     r_preheat = mpc.compute(
@@ -361,7 +353,7 @@ if __name__ == "__main__":
     )
     assert not r_preheat["used_fallback"] and r_preheat["opt_power_w"] >= r_flat["opt_power_w"]
 
-    # 3. Unoccupied setback reduces power when already warm
+    # Verify unoccupied setback drops heating power when the zone is already warm.
     mpc.reset()
     r_unocc = mpc.compute(
         current_temp_c=21.5,
@@ -374,7 +366,7 @@ if __name__ == "__main__":
     )
     assert not r_unocc["used_fallback"] and r_unocc["opt_power_w"] < 300.0 and r_unocc["setpoint_c"] < 21.5
 
-    # 4. Deterministic CustomRBC fallback on forced solver failure
+    # Verify deterministic CustomRBC fallback activates cleanly when QP solver fails.
     mpc_bad = RCMPCController()
     mpc_bad._solve_qp = lambda *args, **kwargs: (None, None, "forced_fail")  # type: ignore[method-assign]
     r_fb = mpc_bad.compute(

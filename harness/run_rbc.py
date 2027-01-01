@@ -1,41 +1,26 @@
-"""Multi-mode benchmark runner for PI verification, Built-In RBC, and Custom RBC.
+# Multi-mode benchmark runner executing 24h PI verification, Built-In BOPTEST RBC, and Custom RBC with shared KPI/chatter helpers for KELVIN.
 
-Supports three CLI modes (`--mode`):
-  - `pi_24h`     : 24-hour cold-start (`start_time=0`) zero-offset PI verification
-                   logged to `logs/pi_zero_offset_verify.csv` (leaves `logs/pi_baseline.csv` untouched).
-  - `builtin`    : Built-In BOPTEST RBC (`{}` empty override payload) on
-                   `peak_heat_day` + `highly_dynamic` logged to `logs/builtin_rbc_run.csv`
-                   (leaves `harness/test_boptest.py` untouched).
-  - `custom_rbc` : Custom Transparent RBC -> 4-Layer SafetyGuardrails -> PIController
-                   on `peak_heat_day` + `highly_dynamic` logged to `logs/rbc_run.csv`.
+from __future__ import annotations  # Enables deferred evaluation of type annotations across runner utilities.
 
-Run from project root:
-  python -m harness.run_rbc --mode pi_24h
-  python -m harness.run_rbc --mode builtin --days 1
-  python -m harness.run_rbc --mode custom_rbc --days 1
-"""
+import argparse  # Parses CLI execution mode, horizon duration, tariff threshold, and output path flags.
+import csv  # Serializes 15-minute benchmark trajectories to CSV logs.
+import math  # Computes linear interpolation bounds and finiteness checks for empirical percentiles.
+import os  # Creates parent log directories prior to writing benchmark CSV files.
+from collections import Counter  # Aggregates SafetyGuardrails trigger frequencies across Custom RBC runs.
+from typing import Any, Dict, List, Optional, Sequence  # Provides static type hints for trajectory and KPI helpers.
 
-from __future__ import annotations
+from controllers.guardrails import SafetyGuardrails  # Enforces shared 4-layer safety stack on Custom RBC proposals.
+from controllers.pi_controller import PIController  # Executes shared inner-loop PI compressor modulation.
+from controllers.rbc import CustomRBC  # Generates forecast-free reactive residential setpoints.
+from harness.boptest_client import BOPTESTClient, parse_state  # Manages Docker BOPTEST sessions and telemetry parsing.
 
-import argparse
-import csv
-import math
-import os
-from collections import Counter
-from typing import Any, Dict, List, Optional, Sequence
-
-from controllers.guardrails import SafetyGuardrails
-from controllers.pi_controller import PIController
-from controllers.rbc import CustomRBC
-from harness.boptest_client import BOPTESTClient, parse_state
-
-STEP_SECONDS = 900
-STEPS_PER_DAY = 86400 // STEP_SECONDS  # 96 steps/day
-DEFAULT_SCENARIO_DAYS = 14             # Full BOPTEST peak_heat_day = 14 days (1344 steps)
+STEP_SECONDS = 900  # Standard 15-minute BOPTEST control timestep (900 s).
+STEPS_PER_DAY = 86400 // STEP_SECONDS  # Exactly 96 control steps per simulated day.
+DEFAULT_SCENARIO_DAYS = 14  # Full BOPTEST peak_heat_day benchmark duration (14 days = 1,344 steps).
 
 
+# Computes linear-interpolated percentile matching numpy.percentile without external dependencies.
 def percentile(values: Sequence[float], pct: float) -> float:
-    """Compute linear-interpolated percentile (matching numpy.percentile) without external deps."""
     clean = sorted(float(v) for v in values if v is not None and math.isfinite(float(v)))
     if not clean:
         return float("nan")
@@ -48,14 +33,14 @@ def percentile(values: Sequence[float], pct: float) -> float:
     return clean[lo] + frac * (clean[hi] - clean[lo])
 
 
+# Counts direction reversals in an actuator signal trajectory to quantify compressor chatter.
 def count_reversals(series: Sequence[float], eps: float = 1e-4) -> int:
-    """Count direction reversals in a control trajectory (actuator chatter metric)."""
     reversals = 0
     prev_dir = 0
     for idx in range(1, len(series)):
         delta = series[idx] - series[idx - 1]
         if abs(delta) <= eps:
-            continue
+            continue  # Ignore numerical noise smaller than eps.
         curr_dir = 1 if delta > 0.0 else -1
         if prev_dir != 0 and curr_dir == -prev_dir:
             reversals += 1
@@ -63,8 +48,8 @@ def count_reversals(series: Sequence[float], eps: float = 1e-4) -> int:
     return reversals
 
 
+# Prints empirical min, median, p90, and max HVAC electrical loads (W) to calibrate Layer 3 ceilings.
 def print_power_stats(hp_powers: Sequence[float], total_powers: Sequence[float]) -> None:
-    """Print empirical min/median/p90/max power stats to calibrate Layer 3 ceiling."""
     print("\n--- Empirical Electrical Power Calibration Stats (W) ---")
     print(
         f"  heat_pump_power_w (reaPHeaPum_y) : "
@@ -82,8 +67,8 @@ def print_power_stats(hp_powers: Sequence[float], total_powers: Sequence[float])
     )
 
 
+# Prints empirical tariff percentiles and fraction of steps at or above the static high-tariff cutoff.
 def print_price_stats(prices: Sequence[float], threshold: float) -> None:
-    """Print empirical min/median/p75/p80/max of PriceElectricPowerHighlyDynamic."""
     clean = [p for p in prices if p is not None and math.isfinite(p)]
     if not clean:
         return
@@ -100,8 +85,8 @@ def print_price_stats(prices: Sequence[float], threshold: float) -> None:
     print(f"  Steps >= threshold ({threshold:.4f})    : {pct_above:.1f}% ({sum(1 for p in clean if p >= threshold)}/{len(clean)})")
 
 
+# Prints official BOPTEST KPI values in a standardized console table.
 def print_kpis(title: str, kpis: Dict[str, Any]) -> None:
-    """Print official BOPTEST KPI dictionary cleanly."""
     print(f"\n--- {title} (Official BOPTEST KPIs) ---")
     for key in ["tdis_tot", "ener_tot", "cost_tot", "pele_tot", "emis_tot", "idis_tot", "pgas_tot", "pdih_tot", "time_rat"]:
         if key in kpis:
@@ -109,6 +94,7 @@ def print_kpis(title: str, kpis: Dict[str, Any]) -> None:
             print(f"  {key:<10}: {val:.6f}" if isinstance(val, (int, float)) else f"  {key:<10}: {val}")
 
 
+# Writes structured step trajectory dictionaries to a UTF-8 CSV file, creating parent directories if needed.
 def write_csv(path: str, fieldnames: List[str], rows: List[Dict[str, Any]]) -> None:
     parent = os.path.dirname(path)
     if parent:
@@ -119,6 +105,7 @@ def write_csv(path: str, fieldnames: List[str], rows: List[Dict[str, Any]]) -> N
         writer.writerows(rows)
 
 
+# Converts CLI --steps or --days flags into a positive integer count of 15-minute control steps.
 def resolve_steps(days: Optional[float], steps: Optional[int], default_days: float = DEFAULT_SCENARIO_DAYS) -> int:
     if steps is not None:
         return max(1, int(steps))
@@ -126,10 +113,10 @@ def resolve_steps(days: Optional[float], steps: Optional[int], default_days: flo
     return max(1, int(round(target_days * STEPS_PER_DAY)))
 
 
+# Runs a 24-hour cold-start (start_time=0) zero-offset PI verification without altering logs/pi_baseline.csv.
 def run_pi_24h(base_url: str, output_path: str) -> Dict[str, Any]:
-    """24h cold-start (start_time=0) zero-offset PI verification for Chapter 5 Table 5.1."""
     setpoint_c = 21.0
-    total_steps = STEPS_PER_DAY  # 96 steps = 24 hours
+    total_steps = STEPS_PER_DAY  # 96 steps = 24 simulated hours.
     pi = PIController(kp=0.5, ki=0.0001, dt_seconds=STEP_SECONDS)
 
     rows: List[Dict[str, Any]] = []
@@ -146,7 +133,7 @@ def run_pi_24h(base_url: str, output_path: str) -> Dict[str, Any]:
 
         for step_idx in range(1, total_steps + 1):
             curr_temp_c = state["zone_temp_c"]
-            u = pi.compute(setpoint_c, curr_temp_c)
+            u = pi.compute(setpoint_c, curr_temp_c)  # Compute bounded compressor drive u in [0, 1].
             u_series.append(u)
 
             next_obs = client.advance({"oveHeaPumY_activate": 1, "oveHeaPumY_u": u})
@@ -187,6 +174,7 @@ def run_pi_24h(base_url: str, output_path: str) -> Dict[str, Any]:
     fieldnames = list(rows[0].keys()) if rows else []
     write_csv(output_path, fieldnames, rows)
 
+    # Compute steady-state tracking error over the final 4 hours (16 steps) to confirm zero offset.
     last_4h = rows[-16:] if len(rows) >= 16 else rows
     last_4h_mean_err = sum(r["error_c"] for r in last_4h) / len(last_4h)
     last_4h_mae = sum(abs(r["error_c"]) for r in last_4h) / len(last_4h)
@@ -205,13 +193,13 @@ def run_pi_24h(base_url: str, output_path: str) -> Dict[str, Any]:
     return {"kpis": kpis, "rows": len(rows), "output_path": output_path}
 
 
+# Runs the Built-In BOPTEST RBC baseline ({} empty override) on peak_heat_day + highly_dynamic.
 def run_builtin_scenario(
     base_url: str,
     output_path: str,
     total_steps: int,
     price_threshold: float,
 ) -> Dict[str, Any]:
-    """Built-In BOPTEST RBC ({} empty override) on peak_heat_day + highly_dynamic."""
     rows: List[Dict[str, Any]] = []
     hp_powers: List[float] = []
     total_powers: List[float] = []
@@ -231,7 +219,7 @@ def run_builtin_scenario(
             if pre_state["price_eur_kwh"] is not None:
                 prices.append(pre_state["price_eur_kwh"])
 
-            # Empty override dict delegates full control to BOPTEST's built-in RBC
+            # Empty override dict delegates full control to BOPTEST's built-in literature baseline RBC.
             next_obs = client.advance({})
             if next_obs is None:
                 print(f"  [builtin] Scenario ended naturally at step {step_idx - 1}.")
@@ -279,6 +267,7 @@ def run_builtin_scenario(
     return {"kpis": kpis, "rows": len(rows), "output_path": output_path}
 
 
+# Runs Custom Transparent RBC routed through the shared 4-layer SafetyGuardrails and PIController stack.
 def run_custom_rbc_scenario(
     base_url: str,
     output_path: str,
@@ -287,7 +276,6 @@ def run_custom_rbc_scenario(
     enable_price_setback: bool,
     peak_power_limit_w: float,
 ) -> Dict[str, Any]:
-    """Custom Transparent RBC -> SafetyGuardrails -> PIController on peak_heat_day + highly_dynamic."""
     rbc = CustomRBC(
         occupied_base_c=21.0,
         comfort_margin_c=0.5,
@@ -329,7 +317,7 @@ def run_custom_rbc_scenario(
             if curr_price is not None:
                 prices.append(curr_price)
 
-            # 1. Forecast-free residential Custom RBC (current clock, price, occupancy, LowerSetp)
+            # Stage 1: Compute forecast-free reactive setpoint from current occupancy and tariff.
             rbc_info = rbc.compute_with_details(
                 sim_time_s=pre_state["sim_time_s"],
                 current_price=curr_price,
@@ -338,7 +326,7 @@ def run_custom_rbc_scenario(
             )
             raw_sp = rbc_info["setpoint_c"]
 
-            # 2. Shared 4-Layer SafetyGuardrails (Layer 3 monitors total HVAC electrical power)
+            # Stage 2: Filter setpoint through shared 4-layer SafetyGuardrails (Layer 3 monitors total HVAC power).
             gr = guardrails.validate(
                 raw_sp,
                 previous_setpoint=prev_safe_sp,
@@ -361,7 +349,7 @@ def run_custom_rbc_scenario(
             for reason in gr["reasons"]:
                 reason_counts[reason] += 1
 
-            # 3. Shared Inner-Loop PI Controller -> BOPTEST compressor override
+            # Stage 3: Convert safe setpoint into heat pump modulation u via shared PIController and advance FMU.
             u = pi.compute(safe_sp, pre_state["zone_temp_c"])
             u_series.append(u)
 
@@ -429,6 +417,7 @@ def run_custom_rbc_scenario(
     return {"kpis": kpis, "rows": len(rows), "output_path": output_path}
 
 
+# Parses CLI arguments and dispatches to pi_24h, builtin, or custom_rbc benchmark execution.
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run PI verification, Built-In BOPTEST RBC, or Custom RBC benchmarks."

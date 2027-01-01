@@ -1,21 +1,15 @@
-"""Shared REST client for local Docker BOPTEST (bestest_hydronic_heat_pump).
+# Context-managed REST client and telemetry normalizer for local Docker BOPTEST (bestest_hydronic_heat_pump).
 
-Provides a context manager that guarantees `PUT /stop/{testid}` on exit and
-supports two mutually exclusive session startup modes:
-  1. Cold-start initialization (`initialize` -> `PUT /initialize/{testid}`)
-  2. Official BOPTEST scenario (`set_scenario` -> `PUT /scenario/{testid}`)
-"""
+from __future__ import annotations  # Enables deferred evaluation of type annotations across client methods.
 
-from __future__ import annotations
+import argparse  # Parses the optional --live flag when running the standalone module self-test.
+from typing import Any, Dict, List, Optional  # Provides static type hints for BOPTEST JSON payloads.
 
-import argparse
-from typing import Any, Dict, List, Optional
-
-import requests
+import requests  # Executes HTTP requests against the local Docker BOPTEST REST server.
 
 KELVIN_OFFSET = 273.15
 
-# Mapping from BOPTEST electricity_price scenario names to exact /forecast_points keys
+# Maps BOPTEST electricity_price scenario names to exact /forecast_points keys.
 PRICE_POINT_BY_TARIFF = {
     "highly_dynamic": "PriceElectricPowerHighlyDynamic",
     "dynamic": "PriceElectricPowerDynamic",
@@ -30,24 +24,19 @@ DEFAULT_FORECAST_CONTEXT_POINTS = [
 ]
 
 
+# Converts temperature from Kelvin to degrees Celsius while preserving None inputs.
 def kelvin_to_celsius(temp_k: Optional[float]) -> Optional[float]:
-    """Convert Kelvin to Celsius, returning None when input is None."""
     if temp_k is None:
         return None
     return float(temp_k) - KELVIN_OFFSET
 
 
+# Normalizes raw BOPTEST measurements and current-step forecast-only points into Celsius, Watts, and tariff units.
 def parse_state(
     obs: Dict[str, Any],
     forecast: Optional[Dict[str, List[Any]]] = None,
     price_point: str = "PriceElectricPowerHighlyDynamic",
 ) -> Dict[str, Any]:
-    """Normalize raw BOPTEST observation + optional current-step forecast into °C / W.
-
-    Step 0 discovery confirmed that `Occupancy[1]`, `LowerSetp[1]`, `UpperSetp[1]`,
-    and electricity tariff prices are forecast-only points (not present in `/advance`
-    measurements), so index 0 of `/forecast` supplies the active step values.
-    """
     sim_time_s = float(obs.get("time", 0.0))
     hour_of_day = (sim_time_s % 86400.0) / 3600.0
 
@@ -66,6 +55,7 @@ def parse_state(
     upper_setp_c: Optional[float] = tset_coo_c
     price_eur_kwh: Optional[float] = None
 
+    # Populate forecast-only boundary channels (occupancy, comfort bounds, dynamic tariff) from index 0.
     if forecast:
         if "TDryBul" in forecast and forecast["TDryBul"] and outdoor_temp_c is None:
             outdoor_temp_c = kelvin_to_celsius(forecast["TDryBul"][0])
@@ -97,9 +87,9 @@ def parse_state(
     }
 
 
+# Context-managed REST client for a single local Docker BOPTEST simulation session with guaranteed worker cleanup.
 class BOPTESTClient:
-    """Context-managed REST client for a single BOPTEST simulation session."""
-
+    # Configures base URL, test case name, HTTP timeout, and reusable requests session.
     def __init__(
         self,
         base_url: str = "http://127.0.0.1:8000",
@@ -110,15 +100,17 @@ class BOPTESTClient:
         self.testcase = testcase
         self.timeout = timeout
         self.testid: Optional[str] = None
-        self.startup_mode: Optional[str] = None  # "cold_start" or "official_scenario"
+        self.startup_mode: Optional[str] = None  # "cold_start" or "official_scenario".
         self.price_point_name: str = PRICE_POINT_BY_TARIFF["highly_dynamic"]
         self.scenario_meta: Dict[str, Any] = {}
         self._session = requests.Session()
 
+    # Selects a BOPTEST worker on entering a context block.
     def __enter__(self) -> "BOPTESTClient":
         self.select()
         return self
 
+    # Guarantees PUT /stop cleanup and closes the HTTP session on exiting a context block.
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         # Always stop the Docker FMU worker even if an exception occurred mid-run.
         try:
@@ -126,13 +118,14 @@ class BOPTESTClient:
         finally:
             self._session.close()
 
+    # Returns the active session testid or raises if select() has not been called.
     def _require_testid(self) -> str:
         if not self.testid:
             raise RuntimeError("No active BOPTEST testid. Use 'with BOPTESTClient() as client:' or call select().")
         return self.testid
 
+    # Selects the BOPTEST test case via POST /testcases/{testcase}/select and stores the session testid.
     def select(self) -> str:
-        """Select the BOPTEST test case and obtain a session testid."""
         resp = self._session.post(
             f"{self.base_url}/testcases/{self.testcase}/select",
             timeout=self.timeout,
@@ -142,8 +135,8 @@ class BOPTESTClient:
         self.startup_mode = None
         return self.testid
 
+    # Idempotently stops the active BOPTEST worker via PUT /stop/{testid}.
     def stop(self) -> None:
-        """Stop the active BOPTEST test session safely (idempotent)."""
         if not self.testid:
             return
         tid = self.testid
@@ -154,11 +147,8 @@ class BOPTESTClient:
         except requests.RequestException as exc:
             print(f"[BOPTESTClient] Warning: failed to stop testid {tid}: {exc}")
 
+    # Starts a cold-start session via PUT /initialize (mutually exclusive with set_scenario) and returns initial obs.
     def initialize(self, start_time: int = 0, warmup_period: int = 0) -> Dict[str, Any]:
-        """Cold-start mode via PUT /initialize (mutually exclusive with set_scenario).
-
-        Returns the normalized initial measurement observation dictionary.
-        """
         if self.startup_mode is not None:
             raise RuntimeError(
                 f"Session already started in '{self.startup_mode}' mode; "
@@ -177,18 +167,12 @@ class BOPTESTClient:
             raise RuntimeError(f"Unexpected /initialize payload: {payload!r}")
         return payload
 
+    # Starts an official BOPTEST scenario via PUT /scenario (mutually exclusive with initialize) and returns initial obs.
     def set_scenario(
         self,
         time_period: str = "peak_heat_day",
         electricity_price: str = "highly_dynamic",
     ) -> Dict[str, Any]:
-        """Official scenario mode via PUT /scenario (mutually exclusive with initialize).
-
-        BOPTEST automatically initializes the FMU at the scenario start time and
-        returns the initial observation dict inside `payload["time_period"]`.
-        Returns that normalized initial observation dictionary directly so callers
-        see the exact same shape as `initialize()`.
-        """
         if self.startup_mode is not None:
             raise RuntimeError(
                 f"Session already started in '{self.startup_mode}' mode; "
@@ -214,8 +198,8 @@ class BOPTESTClient:
             raise RuntimeError(f"Unexpected /scenario time_period payload: {initial_obs!r}")
         return initial_obs
 
+    # Configures the discrete control step interval in seconds via PUT /step/{testid}.
     def set_step(self, step_seconds: int = 900) -> None:
-        """Configure the control step size in seconds."""
         tid = self._require_testid()
         resp = self._session.put(
             f"{self.base_url}/step/{tid}",
@@ -224,11 +208,8 @@ class BOPTESTClient:
         )
         resp.raise_for_status()
 
+    # Advances the simulation by one step via POST /advance/{testid}, returning None when a scenario ends.
     def advance(self, u_payload: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-        """Advance the simulation by one control step.
-
-        Returns the measurement dict, or None when an official BOPTEST scenario reaches its end.
-        """
         tid = self._require_testid()
         resp = self._session.post(
             f"{self.base_url}/advance/{tid}",
@@ -241,13 +222,13 @@ class BOPTESTClient:
             return None
         return payload
 
+    # Queries deterministic BOPTEST forecast channels over horizon seconds via PUT /forecast/{testid}.
     def get_forecast(
         self,
         point_names: List[str],
         horizon: int = 86400,
         interval: int = 900,
     ) -> Dict[str, List[Any]]:
-        """Query BOPTEST deterministic forecast points over `horizon` seconds."""
         tid = self._require_testid()
         resp = self._session.put(
             f"{self.base_url}/forecast/{tid}",
@@ -261,35 +242,38 @@ class BOPTESTClient:
         resp.raise_for_status()
         return resp.json().get("payload", {})
 
+    # Fetches single-step occupancy, comfort bounds, outdoor temperature, and active electricity tariff.
     def get_current_forecast_context(
         self,
         interval: int = 900,
         price_point: Optional[str] = None,
     ) -> Dict[str, List[Any]]:
-        """Fetch current-step occupancy, comfort bounds, outdoor temp, and tariff price."""
         target_price = price_point or self.price_point_name
         points = list(DEFAULT_FORECAST_CONTEXT_POINTS) + [target_price]
         return self.get_forecast(point_names=points, horizon=interval, interval=interval)
 
+    # Retrieves official BOPTEST KPIs (tdis_tot, ener_tot, cost_tot, pele_tot, emis_tot) via GET /kpi/{testid}.
     def get_kpis(self) -> Dict[str, Any]:
-        """Fetch official BOPTEST KPIs for the current session."""
         tid = self._require_testid()
         resp = self._session.get(f"{self.base_url}/kpi/{tid}", timeout=self.timeout)
         resp.raise_for_status()
         return resp.json().get("payload", {})
 
+    # Queries available measurement point metadata via GET /measurements/{testid}.
     def get_measurements_meta(self) -> Dict[str, Any]:
         tid = self._require_testid()
         resp = self._session.get(f"{self.base_url}/measurements/{tid}", timeout=self.timeout)
         resp.raise_for_status()
         return resp.json().get("payload", {})
 
+    # Queries available control override input metadata via GET /inputs/{testid}.
     def get_inputs_meta(self) -> Dict[str, Any]:
         tid = self._require_testid()
         resp = self._session.get(f"{self.base_url}/inputs/{tid}", timeout=self.timeout)
         resp.raise_for_status()
         return resp.json().get("payload", {})
 
+    # Queries available forecast point metadata via GET /forecast_points/{testid}.
     def get_forecast_points_meta(self) -> Dict[str, Any]:
         tid = self._require_testid()
         resp = self._session.get(f"{self.base_url}/forecast_points/{tid}", timeout=self.timeout)
@@ -302,7 +286,7 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", help="Also run a live select/meta/stop check")
     args = parser.parse_args()
 
-    # 1. Offline normalization test
+    # 1. Verify offline Kelvin-to-Celsius conversion, forecast merging, and total electrical power summation.
     sample_obs = {
         "time": 1382400.0,
         "reaTZon_y": 294.15,
@@ -326,7 +310,7 @@ if __name__ == "__main__":
     assert abs(state["total_elec_power_w"] - 2565.0) < 1e-6
     assert abs(state["price_eur_kwh"] - 0.2486) < 1e-6
 
-    # 2. Mutual exclusivity guard test (offline)
+    # 2. Verify initialize() and set_scenario() cannot be combined in the same BOPTEST session.
     dummy = BOPTESTClient()
     dummy.testid = "fake-id"
     dummy.startup_mode = "official_scenario"
@@ -337,7 +321,7 @@ if __name__ == "__main__":
         pass
     print("[PASS] boptest_client.py offline unit checks passed.")
 
-    # 3. Optional live smoke test
+    # 3. Optional live Docker BOPTEST smoke test when --live flag is provided.
     if args.live:
         with BOPTESTClient() as client:
             obs = client.set_scenario("peak_heat_day", "highly_dynamic")

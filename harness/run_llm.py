@@ -1,61 +1,43 @@
-"""Benchmark & Human-in-the-Loop Runner for the Guardrailed Low-Autonomy LLM Agent.
+# Benchmark and human-in-the-loop runner for the Guardrailed Low-Autonomy Gemini HVAC agent on BOPTEST.
 
-Executes the strictly low-autonomy Gemini supervisory controller on the local
-Docker BOPTEST `bestest_hydronic_heat_pump` test case (`peak_heat_day` +
-`highly_dynamic`, dt = 900 s):
-  - Calls Gemini every `--supervisory-interval-steps` steps (default 4 = hourly).
-  - On intermediate 15-minute steps, holds the last supervisory setpoint and
-    still routes it through 4-layer `SafetyGuardrails -> PIController -> BOPTEST`
-    so comfort transitions, peak-demand caps, and PI regulation run every 15 min.
-  - Supports `--interactive` human-in-the-loop (HITL) approval, setpoint
-    override, or mid-run plain-English operator instruction updates.
-  - Logs 15-minute trajectories to `logs/llm_run.csv`, supervisory reasoning
-    traces to `logs/llm_trace.jsonl`, and automatically invokes `harness/judge.py`
-    to write `logs/judge_report.json`.
+from __future__ import annotations  # Enables deferred evaluation of type annotations across runner routines.
 
-Run from project root:
-  .\\venv\\Scripts\\python.exe -m harness.run_llm --steps 16 --supervisory-interval-steps 4
-  .\\venv\\Scripts\\python.exe -m harness.run_llm --days 1 --interactive
-"""
+import argparse  # Parses CLI options for scenario duration, supervisory interval, prompts, and outputs.
+import json  # Serializes per-step supervisory reasoning traces to JSONL.
+import math  # Verifies numeric HITL operator setpoint overrides are finite floats.
+import os  # Creates parent log directories before writing JSONL trace files.
+from typing import Any, Dict, List, Optional, Tuple  # Provides static type hints for runner state and outputs.
 
-from __future__ import annotations
-
-import argparse
-import json
-import math
-import os
-from typing import Any, Dict, List, Optional, Tuple
-
-from controllers.llm_agent import (
-    DEFAULT_OPERATOR_INSTRUCTION,
-    LowAutonomyLLMAgent,
-    MODEL_NAME,
+from controllers.llm_agent import (  # Imports default operator prompt, model constant, and supervisory Gemini agent.
+    DEFAULT_OPERATOR_INSTRUCTION,  # Default plain-English comfort and cost-saving operator objective.
+    LowAutonomyLLMAgent,  # Strictly JSON-output supervisory setpoint advisor with 1-retry and fallback.
+    MODEL_NAME,  # Default Gemini model identifier used for supervisory calls and optional auditing.
 )
-from harness.boptest_client import BOPTESTClient
-from harness.judge import print_judge_summary, run_judge
-from harness.run_rbc import (
-    STEP_SECONDS,
-    STEPS_PER_DAY,
-    print_kpis,
-    print_power_stats,
-    print_price_stats,
-    resolve_steps,
-    write_csv,
+from harness.boptest_client import BOPTESTClient  # Manages local Docker BOPTEST lifecycle and scenario stepping.
+from harness.judge import print_judge_summary, run_judge  # Runs Dual-Tier Judge evaluation automatically after each episode.
+from harness.run_rbc import (  # Reuses shared timing constants, CSV persistence, and diagnostic printers.
+    STEP_SECONDS,  # Standard 900-second (15-minute) inner control interval.
+    STEPS_PER_DAY,  # 96 control steps per 24-hour simulated day.
+    print_kpis,  # Prints formatted official BOPTEST KPIs at run completion.
+    print_power_stats,  # Prints empirical electrical power percentiles for peak-ceiling verification.
+    print_price_stats,  # Prints empirical dynamic tariff summary statistics.
+    resolve_steps,  # Converts --days and --steps CLI flags into total simulation steps.
+    write_csv,  # Persists 15-minute closed-loop trajectory rows to CSV.
 )
-from harness.tools import (
-    DEFAULT_HIGH_PRICE_THRESHOLD,
-    DEFAULT_PEAK_POWER_LIMIT_W,
-    HVACToolbox,
+from harness.tools import (  # Imports guarded HVAC toolbox and default tariff and peak-power thresholds.
+    DEFAULT_HIGH_PRICE_THRESHOLD,  # Static high-tariff threshold (0.2720 EUR/kWh).
+    DEFAULT_PEAK_POWER_LIMIT_W,  # Layer 3 total electrical peak demand ceiling (3300.0 W).
+    HVACToolbox,  # Enforces the strict three-tool boundary around BOPTEST, guardrails, and PI.
 )
 
 
+# Prints a concise state, forecast, and Gemini proposal summary panel for interactive HITL review.
 def _format_hitl_panel(
     step_idx: int,
     state: Dict[str, Any],
     forecast: Dict[str, Any],
     decision: Dict[str, Any],
 ) -> None:
-    """Print concise state, forecast, and LLM proposal for --interactive review."""
     fc_sum = forecast.get("summary") or {}
     print("\n" + "=" * 72)
     print(
@@ -84,6 +66,7 @@ def _format_hitl_panel(
     print("=" * 72)
 
 
+# Runs interactive HITL approval loop supporting approval, numeric override, live prompt re-query, or clean quit.
 def _prompt_hitl_operator(
     step_idx: int,
     state: Dict[str, Any],
@@ -91,10 +74,6 @@ def _prompt_hitl_operator(
     agent: LowAutonomyLLMAgent,
     decision: Dict[str, Any],
 ) -> Tuple[Dict[str, Any], Any, str, bool]:
-    """Interactive approval loop: approve, numeric override, new instruction, or quit.
-
-    Returns `(final_decision, raw_setpoint_for_guardrails, operator_action, stop_requested)`.
-    """
     current_decision = decision
     while True:
         _format_hitl_panel(step_idx, state, forecast, current_decision)
@@ -113,7 +92,7 @@ def _prompt_hitl_operator(
             raw_sp = None if current_decision["fallback_used"] else current_decision["proposed_setpoint_c"]
             return current_decision, raw_sp, "quit_requested", True
 
-        # Try numeric setpoint override first
+        # Attempt to parse operator input as an explicit finite numeric setpoint override first.
         try:
             override_sp = float(user_in)
             if math.isfinite(override_sp):
@@ -121,7 +100,7 @@ def _prompt_hitl_operator(
         except ValueError:
             pass
 
-        # Otherwise treat input as a new plain-English operator instruction and re-query Gemini
+        # Treat non-numeric input as a new plain-English operator instruction and re-query Gemini immediately.
         new_instruction = user_in[7:].strip() if user_in.lower().startswith("prompt:") else user_in
         if new_instruction:
             agent.set_operator_instruction(new_instruction)
@@ -129,6 +108,7 @@ def _prompt_hitl_operator(
             current_decision = agent.propose_setpoint(state, forecast, operator_instruction=new_instruction)
 
 
+# Persists a list of supervisory reasoning trace dictionaries as newline-delimited JSON.
 def write_jsonl(path: str, records: List[Dict[str, Any]]) -> None:
     parent = os.path.dirname(path)
     if parent:
@@ -138,6 +118,7 @@ def write_jsonl(path: str, records: List[Dict[str, Any]]) -> None:
             fh.write(json.dumps(rec) + "\n")
 
 
+# Executes the Guardrailed Low-Autonomy Gemini Agent on BOPTEST peak_heat_day + highly_dynamic and invokes Dual-Tier Judge.
 def run_llm_scenario(
     *,
     base_url: str = "http://127.0.0.1:8000",
@@ -156,7 +137,6 @@ def run_llm_scenario(
     enable_llm_audit: bool = False,
     audit_sample: int = 24,
 ) -> Dict[str, Any]:
-    """Run the Guardrailed Low-Autonomy LLM Agent on peak_heat_day + highly_dynamic."""
     interval = max(1, int(supervisory_interval_steps))
     agent = LowAutonomyLLMAgent(
         model_name=model_name,
@@ -202,11 +182,11 @@ def run_llm_scenario(
             forecast_data: Optional[Dict[str, Any]] = None
 
             if is_supervisory_step:
-                # 1. Read-only observations via strictly exposed tools
+                # Query read-only zone telemetry and deterministic forecast through the strict toolbox.
                 state_snapshot = toolbox.get_zone_state()
                 forecast_data = toolbox.get_forecast_and_price(horizon_hours=horizon_hours)
 
-                # 2. Strictly low-autonomy Gemini supervisory proposal
+                # Request a strict JSON supervisory setpoint proposal from Gemini.
                 decision = agent.propose_setpoint(state_snapshot, forecast_data)
 
                 if interactive:
@@ -221,15 +201,13 @@ def run_llm_scenario(
                         print(f"  [HITL] Operator stopped run cleanly before step {step_idx}.")
                         break
                 else:
-                    # Pass raw_setpoint=None on LLM failure so SafetyGuardrails Layer 4
-                    # deterministically applies CustomRBC and records invalid_schema_rbc_fallback.
+                    # Pass None on LLM failure so Guardrails Layer 4 applies CustomRBC and records the fallback tag.
                     raw_sp_for_step = None if decision["fallback_used"] else decision["proposed_setpoint_c"]
             else:
-                # Intermediate 15-min step: hold last supervisory setpoint and STILL route
-                # through SafetyGuardrails -> PIController -> BOPTESTClient.advance().
+                # Hold the last supervisory setpoint on intermediate 15-min steps while still running Guardrails -> PI.
                 raw_sp_for_step = held_supervisory_sp
 
-            # Pass exact failure_reason so Layer 4 logs api_error or api_timeout distinctly
+            # Forward exact failure_reason so Layer 4 distinguishes api_error, api_timeout, and schema fallbacks.
             step_fallback_reason = (
                 decision["failure_reason"]
                 if (is_supervisory_step and decision is not None and decision["fallback_used"])
@@ -246,10 +224,7 @@ def run_llm_scenario(
             u_hp = step_res["u_hp"]
             integral = step_res["integral"]
 
-            # Update held setpoint for intermediate steps:
-            # - On normal supervisory step (or HITL override), hold the approved raw target.
-            # - On LLM fallback, hold the Layer 4 safe_setpoint so intermediate steps do not
-            #   artificially triple-count a single LLM failure as 4 Layer 4 fallbacks.
+            # Hold the approved raw target (or Layer 4 safe_setpoint on fallback) so intermediate steps do not multi-count one failure.
             if is_supervisory_step:
                 held_supervisory_sp = raw_sp_for_step if raw_sp_for_step is not None else gr["safe_setpoint"]
 
@@ -343,7 +318,7 @@ def run_llm_scenario(
     print_price_stats(prices, threshold=price_threshold)
     print_kpis("Guardrailed Low-Autonomy LLM Agent", kpis)
 
-    # Automatically trigger Dual-Tier Judge and save logs/judge_report.json
+    # Automatically run the Dual-Tier Judge and persist the evaluation report to JSON.
     judge_report = run_judge(
         csv_path=csv_output,
         trace_path=trace_output,
@@ -366,6 +341,7 @@ def run_llm_scenario(
     }
 
 
+# Parses CLI arguments and launches the Guardrailed Low-Autonomy Gemini HVAC benchmark runner.
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run the Guardrailed Low-Autonomy Gemini HVAC Supervisory Agent."
