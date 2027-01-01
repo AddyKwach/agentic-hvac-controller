@@ -3,3 +3,5 @@ venv/
 __pycache__/
 *.pyc
 GEMINI.md
+docs/ENGINEERING_LOG.md
+docs/PROJECT_SPEC.md
